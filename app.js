@@ -316,22 +316,77 @@ async function pickSongs(title, exclude = new Set()) {
   return v === 'ok' ? picked : [];
 }
 
+/* ---------- canciones repetidas ---------- */
+// Huella del audio: lee un trozo del sonido (saltando etiquetas), así detecta el mismo archivo aunque le cambien nombre o datos
+async function audioStart(blob) {
+  const h = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  if (h[0] === 73 && h[1] === 68 && h[2] === 51) return 10 + ss32(h, 6) + (h[5] & 0x10 ? 10 : 0);
+  if (h[4] === 0x66 && h[5] === 0x74 && h[6] === 0x79 && h[7] === 0x70) {
+    let off = 0;
+    while (off + 16 <= blob.size) { const a = new Uint8Array(await blob.slice(off, off + 16).arrayBuffer()); let sz = be32(a, 0), hs = 8;
+      if (sz === 1) { sz = be32(a, 8) * 4294967296 + be32(a, 12); hs = 16; } else if (sz === 0) sz = blob.size - off;
+      if (String.fromCharCode(a[4], a[5], a[6], a[7]) === 'mdat') return off + hs; if (sz < 8) break; off += sz; }
+  }
+  return 0;
+}
+async function fingerprint(blob) {
+  try { const st = await audioStart(blob), from = Math.min(st + 32768, Math.max(st, blob.size - 65536));
+    const b = new Uint8Array(await blob.slice(from, from + 65536).arrayBuffer()); let h = 2166136261;
+    for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36) + '-' + b.length; } catch { return ''; }
+}
+const titleKey = x => norm(x.title) + '|' + norm(mainArtist(x));
+function isDup(a, b) {
+  if (a.fp && b.fp && a.fp === b.fp) return true;
+  if (!norm(a.title) || titleKey(a) !== titleKey(b)) return false;
+  return !a.duration || !b.duration || Math.abs(a.duration - b.duration) <= 4;   // misma canción, misma duración (una versión en vivo dura distinto)
+}
+async function findDuplicates() {
+  toast('Buscando repetidas…', 0);
+  for (const x of songs) if (!x.fp) { const buf = await DB.get('files', x.id); if (buf) { x.fp = await fingerprint(new Blob([buf])); await DB.put('songs', x); } }
+  const groups = [], seen = new Set();
+  for (const a of songs) { if (seen.has(a.id)) continue; const g = [a];
+    for (const b of songs) if (b !== a && !seen.has(b.id) && isDup(a, b)) g.push(b);
+    if (g.length > 1) { g.forEach(x => seen.add(x.id)); groups.push(g); } }
+  $('#toast').hidden = true;
+  if (!groups.length) { toast('No tienes canciones repetidas'); return; }
+  // se queda la mejor copia: la que tiene portada y, después, la de mayor calidad (archivo más grande)
+  for (const g of groups) g.sort((a, b) => (!!b.cover - !!a.cover) || (b.size - a.size));
+  const extra = groups.reduce((t, g) => t + g.length - 1, 0);
+  const ok = await openDialog(`<h3>Encontré ${extra} copia${extra === 1 ? '' : 's'} de más</h3>
+    <p>Me quedo con la mejor de cada una (con portada y mejor calidad). En tus playlists se cambian solas por la que se queda.</p>
+    <div class="choices">${groups.map(g => `<label>${artFor(g[0], 'sm')}<span class="txt"><span>${esc(g[0].title)}</span><small>${esc(g[0].artist || '')} · ${g.length} copias</small></span></label>`).join('')}</div>
+    <div class="dlgBtns"><button class="pill" type="button" data-close>Cancelar</button><button class="pill acc" value="ok">Borrar copias</button></div>`);
+  if (ok !== 'ok') return;
+  for (const g of groups) { const keep = g[0];
+    for (const x of g.slice(1)) {
+      for (const p of playlists) { let ch = false; for (const it of p.items) if (it.songId === x.id) { it.songId = keep.id; ch = true; } if (ch) await DB.put('playlists', p); }
+      if (cur() === x) audio.pause();
+      await DB.del('files', x.id); await DB.del('songs', x.id); byId.delete(x.id);
+    } }
+  const gone = new Set(groups.flatMap(g => g.slice(1).map(x => x.id)));
+  songs = songs.filter(x => !gone.has(x.id)); P.queue = P.queue.filter(id => !gone.has(id)); setOrder(); saveState();
+  render(); toast(`Listo: borré ${extra} copia${extra === 1 ? '' : 's'}`);
+}
+
 /* ---------- importar canciones ---------- */
 async function importFiles(files) {
   files = [...files]; if (!files.length) return;
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
-  let added = 0, skipped = 0;
+  let added = 0; const dups = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     toast(`Guardando ${i + 1} de ${files.length}…`, 0);
     try {
       const tags = await readTags(f), fn = fromFilename(f.name);
       const title = tags.title || fn.title, artist = tags.artist || fn.artist;
-      if (songs.some(s => s.size === f.size && s.title === title && s.artist === artist)) { skipped++; continue; }
-      const buf = await f.arrayBuffer();
       const type = f.type || (/\.m4a$/i.test(f.name) ? 'audio/mp4' : 'audio/mpeg');
-      const song = { id: uid(), title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, genre: cleanGenre(tags.genre), cover: tags.cover || null, size: f.size, type,
-        duration: await getDuration(new Blob([buf], { type })), added: Date.now() };
+      const probe = { title, artist, fp: await fingerprint(f), duration: await getDuration(f) };
+      const twin = songs.find(x => isDup(probe, x));
+      if (twin) { dups.push([f.name, twin]); continue; }       // ya la tienes: no se sube
+      const buf = await f.arrayBuffer();
+      const song = { id: uid(), fp: probe.fp, title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, genre: cleanGenre(tags.genre), cover: tags.cover || null, size: f.size, type,
+        duration: probe.duration, added: Date.now() };
       await DB.put('files', buf, song.id);
       await DB.put('songs', song);
       songs.push(song); byId.set(song.id, song); added++;
@@ -341,8 +396,11 @@ async function importFiles(files) {
   for (const x of songs) if (!x.cover && x.album) { const y = sameAlbum(x).find(z => z.cover); if (y) { x.cover = y.cover; await DB.put('songs', x); } }
   const linked = await autoLink();
   await inferGenres();
-  toast((added === 1 ? '1 canción agregada' : `${added} canciones agregadas`) + (skipped ? `, ${skipped} repetida${skipped === 1 ? '' : 's'}` : '') + (linked ? `. ${linked} acomodada${linked === 1 ? '' : 's'} en tus playlists` : ''), 3500);
   render();
+  toast((added === 1 ? '1 canción agregada' : `${added} canciones agregadas`) + (linked ? `. ${linked} acomodada${linked === 1 ? '' : 's'} en tus playlists` : ''), 3500);
+  if (dups.length) openDialog(`<h3>${dups.length === 1 ? 'Esta ya la tenías' : `Estas ${dups.length} ya las tenías`}</h3><p>No se subieron para que no haya repetidas.</p>
+    <div class="choices">${dups.map(([n, t]) => `<label>${artFor(t, 'sm')}<span class="txt"><span>${esc(t.title)}</span><small>${esc(t.artist || '')} · archivo: ${esc(n)}</small></span></label>`).join('')}</div>
+    <div class="dlgBtns"><button class="pill acc" value="ok">Entendido</button></div>`);
 }
 
 /* ---------- listas importadas (Spotify / Exportify / texto) ---------- */
@@ -720,6 +778,9 @@ function helpHTML() {
   <p>Si tu canción ya trae portada, aparece sola. Si no, toca los <b>···</b> de la canción y elige <b>Poner portada</b> para escoger una foto o captura de tu galería. Si la canción tiene álbum, puedes ponerla a todo el álbum de una vez. Las playlists también: <b>···</b> arriba a la derecha → <b>Poner portada</b>.</p>
   <h2>Tus playlists de Spotify</h2>
   <p>En Playlists toca <b>Importar lista de Spotify</b> y pega la lista de canciones (o el archivo .csv de exportify.net). Las canciones que ya tengas se acomodan solas; las que falten quedan marcadas para que las consigas. Cuando las agregues, entran solas en su lugar.</p>
+  <h2>Canciones repetidas</h2>
+  <p>La app no deja subir una canción que ya tienes, aunque el archivo tenga otro nombre o diga «Remastered». Si quieres revisar tu biblioteca:</p>
+  <button class="pill acc" data-act="findDups">Buscar y borrar repetidas</button>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -750,6 +811,7 @@ document.addEventListener('click', async e => {
     else if (act === 'back') { view = view.from ? view.from : { tab: { playlist: 'playlists', artist: 'artists', genre: 'genres', help: 'songs' }[view.tab] || (view.back === 'artist' ? 'artist' : 'albums'), key: view.artistKey }; editMode = false; render(); scrollTo(0, 0); }
     else if (act === 'newAl') createAlbum();
     else if (act === 'alMenu') { const al = getAlbums().find(a => a.key === view.key); if (al) albumMenu(al); }
+    else if (act === 'findDups') findDuplicates();
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
       const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
