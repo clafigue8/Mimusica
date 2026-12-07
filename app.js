@@ -198,7 +198,7 @@ function parseTrackList(text) {
     let ti = find(/track name/, /canci[oó]n/, /t[ií]tulo/, /^title$/, /^name$|nombre/), ai = find(/artist/), al = find(/album name/, /[aá]lbum/);
     let body = rows.slice(1);
     if (ti < 0) { body = rows; const numFirst = /^\d+$/.test((rows[0][0] || '').trim()); ti = numFirst ? 1 : 0; ai = ti + 1; al = ti + 2; }
-    return body.map(r => ({ title: (r[ti] || '').trim(), artist: (r[ai] || '').split(/;|,(?=\S)/)[0].trim(), album: (r[al] || '').trim() })).filter(x => x.title);
+    return body.map(r => ({ title: (r[ti] || '').trim(), artist: (r[ai] || '').split(/\s*[;,]\s*/)[0].trim(), album: (r[al] || '').trim() })).filter(x => x.title);
   }
   return text.split(/\r?\n/).map(l => l.replace(/^\s*\d{1,4}\s*[.)\-:]\s*/, '').trim()).filter(Boolean).map(l => {
     const p = l.split(/\s+[-–—]\s+/);
