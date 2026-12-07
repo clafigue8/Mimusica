@@ -134,3 +134,13 @@ dialog textarea{min-height:150px;resize:vertical}
 .sub{font-size:20px;margin:18px 18px 10px}
 .link{color:var(--acc);cursor:pointer}
 .tabs button{font-size:10.5px}
+.gGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px;padding:4px 16px 8px}
+.gTile{position:relative;overflow:hidden;min-height:104px;padding:14px;border-radius:14px;text-align:left;display:flex;flex-direction:column;gap:3px;
+  background:linear-gradient(135deg,hsl(var(--h) 62% 44%),hsl(calc(var(--h) + 40) 58% 26%))}
+.gTile.none{background:var(--bg3)}
+.gTile b{position:relative;z-index:1;font-size:18px;line-height:1.15;font-weight:800;max-width:75%}
+.gTile small{position:relative;z-index:1;font-size:12.5px;color:#ffffffcc;max-width:70%}
+.gTile .art.tilt{position:absolute;right:-12px;bottom:-8px;width:72px;height:72px;transform:rotate(22deg);box-shadow:0 6px 16px #0006}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:0 16px 12px}
+.chip{flex:none;display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px 0 4px;border-radius:22px;background:var(--bg2);font-size:14px;font-weight:600}
+.chip .art{width:34px;height:34px}

@@ -60,7 +60,7 @@ async function readTags(file) {
     const v22 = ver === 2, hl = v22 ? 6 : 10, il = v22 ? 3 : 4;
     let p = 0;
     if (!v22 && h[5] & 0x40) p = ver === 4 ? ss32(b, 0) : be32(b, 0) + 4;
-    const map = { TIT2: 'title', TT2: 'title', TPE1: 'artist', TP1: 'artist', TALB: 'album', TAL: 'album', TPE2: 'albumArtist', TP2: 'albumArtist', TRCK: 'track', TRK: 'track' };
+    const map = { TIT2: 'title', TT2: 'title', TPE1: 'artist', TP1: 'artist', TALB: 'album', TAL: 'album', TPE2: 'albumArtist', TP2: 'albumArtist', TRCK: 'track', TRK: 'track', TCON: 'genre', TCO: 'genre' };
     while (p + hl <= b.length) {
       const id = String.fromCharCode(...b.subarray(p, p + il));
       if (!/^[A-Z0-9]+$/.test(id)) break;
@@ -92,11 +92,12 @@ async function readMP4(file) {
   let r = find(moov, 0, moov.length, 'udta'); if (!r) return out;
   r = find(moov, r[0], r[1], 'meta'); if (!r) return out;
   r = find(moov, r[0] + 4, r[1], 'ilst'); if (!r) return out;
-  const map = { '\u00a9nam': 'title', '\u00a9ART': 'artist', 'aART': 'artist2', '\u00a9alb': 'album' };
+  const map = { '\u00a9gen': 'genre', '\u00a9nam': 'title', '\u00a9ART': 'artist', 'aART': 'artist2', '\u00a9alb': 'album' };
   kids(moov, r[0], r[1], (t, a, z) => {
     const d = find(moov, a, z, 'data'); if (!d) return;
     const type = be32(moov, d[0]) & 0xffffff, payload = moov.subarray(d[0] + 8, d[1]);
     if (map[t] && !out[map[t]]) out[map[t]] = new TextDecoder('utf-8').decode(payload).trim();
+    else if (t === 'gnre' && payload.length >= 2 && !out.genre) out.genre = '(' + ((payload[0] << 8 | payload[1]) - 1) + ')';
     else if (t === 'trkn' && payload.length >= 4) out.track = String(payload[2] << 8 | payload[3]);
     else if (t === 'covr' && !out.cover) out.cover = new Blob([payload.slice()], { type: type === 14 ? 'image/png' : 'image/jpeg' });
   });
@@ -201,6 +202,7 @@ async function albumMenu(al) {
     { label: 'Agregar canciones a este álbum', value: 'add' },
     { label: 'Cambiar portada (desde Fotos)', value: 'cover', photo: true },
     { label: 'Cambiar nombre del álbum', value: 'ren' }, { label: 'Cambiar artista del álbum', value: 'art' },
+    { label: 'Cambiar género del álbum', value: 'genre' },
     { label: 'Crear playlist con este álbum', value: 'pl' },
     { label: 'Deshacer álbum (las canciones se quedan)', value: 'del', danger: true }]);
   if (a === 'add') { const ids = await pickSongs('Agregar a «' + al.name + '»', new Set(al.songs.map(x => x.id)));
@@ -208,10 +210,57 @@ async function albumMenu(al) {
   else if (a === 'cover') { const b = await waitImage(); if (b) { await editAlbumSongs(al.songs, x => { x.cover = b; setCoverURL(x.id, null); }); toast('Portada lista'); } }
   else if (a === 'ren') { const n = await askText('Nombre del álbum', '', al.name); if (n) { await editAlbumSongs(al.songs, x => { x.album = n; }); view.key = albumKey(al.songs[0]); render(); } }
   else if (a === 'art') { const n = await askText('Artista del álbum', '', al.artist); if (n) { await editAlbumSongs(al.songs, x => { x.albumArtist = n; if (!x.artist) x.artist = n; }); view.key = albumKey(al.songs[0]); render(); } }
+  else if (a === 'genre') setGenre(al.songs, await pickGenre('Género de «' + al.name + '»', al.songs[0].genre));
   else if (a === 'pl') { const p = { id: uid(), name: al.name, items: al.songs.map(x => ({ songId: x.id, title: x.title, artist: x.artist })), created: Date.now() };
     playlists.push(p); await DB.put('playlists', p); toast('Playlist creada'); }
   else if (a === 'del') { if (await confirmBox('¿Deshacer álbum?', `Las ${al.songs.length} canciones se quedan en tu biblioteca, solo pierden el nombre del álbum.`, 'Deshacer')) {
     await editAlbumSongs(al.songs, x => { x.album = ''; x.albumArtist = ''; }); view = { tab: 'albums' }; render(); } }
+}
+/* géneros */
+const ID3G = 'Blues,Classic Rock,Country,Dance,Disco,Funk,Grunge,Hip-Hop,Jazz,Metal,New Age,Oldies,Other,Pop,R&B,Rap,Reggae,Rock,Techno,Industrial,Alternative,Ska,Death Metal,Pranks,Soundtrack,Euro-Techno,Ambient,Trip-Hop,Vocal,Jazz+Funk,Fusion,Trance,Classical,Instrumental,Acid,House,Game,Sound Clip,Gospel,Noise,Alternative Rock,Bass,Soul,Punk,Space,Meditative,Instrumental Pop,Instrumental Rock,Ethnic,Gothic,Darkwave,Techno-Industrial,Electronic,Pop-Folk,Eurodance,Dream,Southern Rock,Comedy,Cult,Gangsta,Top 40,Christian Rap,Pop/Funk,Jungle,Native American,Cabaret,New Wave,Psychedelic,Rave,Showtunes,Trailer,Lo-Fi,Tribal,Acid Punk,Acid Jazz,Polka,Retro,Musical,Rock & Roll,Hard Rock'.split(',');
+function cleanGenre(g) {
+  g = (g || '').trim(); if (!g) return '';
+  const m = g.match(/^\((\d+)\)(.*)$/) || g.match(/^(\d+)()$/);
+  if (m) g = m[2].trim() || ID3G[+m[1]] || '';
+  g = g.split(/\s*[;/\\]\s*/)[0].trim();
+  return g ? g[0].toUpperCase() + g.slice(1) : '';
+}
+// Géneros de los artistas de tu Metal Mix (se usan solo si la canción no trae género)
+const ARTIST_GENRE = { 'rammstein': 'Metal industrial', 'ghost': 'Heavy metal', 'skillet': 'Hard rock', 'metallica': 'Thrash metal', 'slipknot': 'Nu metal',
+  'megadeth': 'Thrash metal', 'iron maiden': 'Heavy metal', 'slayer': 'Thrash metal', 'judas priest': 'Heavy metal', 'avenged sevenfold': 'Heavy metal',
+  'motorhead': 'Heavy metal', 'ozzy osbourne': 'Heavy metal', 'bullet for my valentine': 'Metalcore', 'architects': 'Metalcore', 'motionless in white': 'Metalcore',
+  'gojira': 'Metal progresivo', 'i prevail': 'Metalcore', 'bad omens': 'Metalcore', 'poppy': 'Metal alternativo', 'helloween': 'Power metal', 'korn': 'Nu metal',
+  'sabaton': 'Power metal', 'trivium': 'Metalcore', 'in flames': 'Death metal melódico', 'manowar': 'Power metal', 'drowning pool': 'Nu metal',
+  'amon amarth': 'Death metal melódico', 'bring me the horizon': 'Metalcore', 'falling in reverse': 'Post-hardcore', 'dragonforce': 'Power metal',
+  'five finger death punch': 'Groove metal', 'dio': 'Heavy metal', 'lamb of god': 'Groove metal', 'lorna shore': 'Deathcore', 'system of a down': 'Metal alternativo',
+  'linkin park': 'Nu metal', 'black sabbath': 'Heavy metal', 'pantera': 'Groove metal', 'disturbed': 'Metal alternativo', 'avenged': 'Heavy metal' };
+const genreKey = g => norm(g);
+async function inferGenres() {
+  const fixed = songs.filter(x => x.genre && !x.genreAuto), byAlbum = new Map(), byArtist = new Map();
+  for (const x of fixed) { if (x.album && !byAlbum.has(albumKey(x))) byAlbum.set(albumKey(x), x.genre); const a = norm(mainArtist(x)); if (!byArtist.has(a)) byArtist.set(a, x.genre); }
+  for (const x of songs) if (!x.genre || x.genreAuto) {
+    const a = norm(mainArtist(x));
+    const g = (x.album && byAlbum.get(albumKey(x))) || byArtist.get(a) || ARTIST_GENRE[a] || '';
+    if (g !== (x.genre || '')) { x.genre = g; x.genreAuto = !!g; await DB.put('songs', x); }
+  }
+}
+function getGenres() {
+  const m = new Map();
+  for (const x of songs) { const name = x.genre || 'Sin género', k = x.genre ? genreKey(name) : '_none';
+    if (!m.has(k)) m.set(k, { key: k, name, songs: [] }); m.get(k).songs.push(x); }
+  const list = [...m.values()]; for (const g of list) g.artists = new Set(g.songs.map(x => mainArtist(x))).size;
+  return list.sort((a, b) => (a.key === '_none') - (b.key === '_none') || b.songs.length - a.songs.length || a.name.localeCompare(b.name, 'es'));
+}
+async function pickGenre(title, current) {
+  const known = getGenres().filter(g => g.key !== '_none').map(g => g.name);
+  const v = await choose(title, [...known.map(g => ({ label: (genreKey(g) === genreKey(current) ? '✓ ' : '') + g, value: g })), { label: 'Otro género…', value: '_new' }, { label: 'Automático (según artista)', value: '_auto' }]);
+  if (v === '_new') return await askText('Nuevo género', 'Por ejemplo: Rock, Reguetón, Thrash metal…', '', 'Guardar');
+  return v;
+}
+async function setGenre(list, g) {
+  if (!g) return;
+  for (const x of list) { if (g === '_auto') { x.genre = ''; x.genreAuto = true; } else { x.genre = g; x.genreAuto = false; } await DB.put('songs', x); }
+  await inferGenres(); render(); toast(g === '_auto' ? 'Género automático' : 'Género: ' + g);
 }
 const sortSongs = () => songs.sort((a, b) => a.title.localeCompare(b.title, 'es', { sensitivity: 'base' }));
 
@@ -277,7 +326,7 @@ async function importFiles(files) {
       if (songs.some(s => s.size === f.size && s.title === title && s.artist === artist)) { skipped++; continue; }
       const buf = await f.arrayBuffer();
       const type = f.type || (/\.m4a$/i.test(f.name) ? 'audio/mp4' : 'audio/mpeg');
-      const song = { id: uid(), title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, cover: tags.cover || null, size: f.size, type,
+      const song = { id: uid(), title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, genre: cleanGenre(tags.genre), cover: tags.cover || null, size: f.size, type,
         duration: await getDuration(new Blob([buf], { type })), added: Date.now() };
       await DB.put('files', buf, song.id);
       await DB.put('songs', song);
@@ -287,6 +336,7 @@ async function importFiles(files) {
   sortSongs();
   for (const x of songs) if (!x.cover && x.album) { const y = sameAlbum(x).find(z => z.cover); if (y) { x.cover = y.cover; await DB.put('songs', x); } }
   const linked = await autoLink();
+  await inferGenres();
   toast((added === 1 ? '1 canción agregada' : `${added} canciones agregadas`) + (skipped ? `, ${skipped} repetida${skipped === 1 ? '' : 's'}` : '') + (linked ? `. ${linked} acomodada${linked === 1 ? '' : 's'} en tus playlists` : ''), 3500);
   render();
 }
@@ -483,7 +533,9 @@ async function songMenu(s) {
     { label: 'Ir al artista ' + mainArtist(s), value: 'goar' },
     { label: s.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
     ...(s.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
+    { label: 'Género: ' + (s.genre || 'sin género') + ' → cambiar', value: 'genre' },
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
+  if (a === 'genre') return setGenre([s], await pickGenre('Género de «' + s.title + '»', s.genre));
   if (a === 'goal') { view = { tab: 'album', key: albumKey(s), back: 'albums' }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
   if (a === 'goar') { view = { tab: 'artist', key: norm(mainArtist(s)) || mainArtist(s) }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
   if (a === 'mkal') return createAlbum([s]);
@@ -558,7 +610,7 @@ function renderSongs() {
 }
 function render() {
   const main = $('#main'), top = $('#topActions');
-  const tabOf = { playlist: 'playlists', album: view.back || 'albums', artist: 'artists' }[view.tab] || view.tab;
+  const tabOf = { playlist: 'playlists', album: view.back || 'albums', artist: 'artists', genre: 'genres', help: 'songs' }[view.tab] || view.tab;
   for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('on', b.dataset.tab === tabOf);
   const backBtn = t => `<button class="icon" data-act="back" aria-label="Atrás" style="margin-left:-12px;vertical-align:middle"><svg><use href="#i-back"/></svg></button>${esc(t)}`;
   const songList = (list, label, num) => { setTimeout(() => { const l = $('#songList'); if (l) { l._ids = list.map(x => x.id); l._label = label; } });
@@ -568,7 +620,7 @@ function render() {
   if (view.tab === 'songs') {
     $('#viewTitle').textContent = 'Canciones';
     if (!songs.length) { main.innerHTML = `<div class="empty"><h2>Tu biblioteca está vacía</h2><p>Elige tus archivos de música desde la app Archivos del iPhone. Se guardan aquí y suenan sin internet.</p>${addBtn}</div>`; return; }
-    top.innerHTML = '<button class="icon" data-act="addSongs" aria-label="Agregar canciones"><svg><use href="#i-plus"/></svg></button>';
+    top.innerHTML = '<button class="icon" data-act="help" aria-label="Ayuda"><svg><use href="#i-help"/></svg></button><button class="icon" data-act="addSongs" aria-label="Agregar canciones"><svg><use href="#i-plus"/></svg></button>';
     main.innerHTML = `<label class="search"><svg><use href="#i-search"/></svg><input type="text" id="q" placeholder="Buscar canción, artista o álbum" value="${esc(query)}"></label>
       <div class="bar"><button class="pill acc" data-act="playAll"><svg><use href="#i-play"/></svg>Reproducir</button><button class="pill" data-act="shuffleAll"><svg><use href="#i-shuffle"/></svg>Aleatorio</button></div>
       <p class="count" id="songCount"></p><ul class="list" id="songList"></ul>`;
@@ -597,9 +649,26 @@ function render() {
   } else if (view.tab === 'artist') {
     const ar = getArtists().find(a => a.key === view.key); if (!ar) { view = { tab: 'artists' }; return render(); }
     $('#viewTitle').innerHTML = backBtn(ar.name);
+    top.innerHTML = '<button class="icon" data-act="arMenu" aria-label="Opciones"><svg><use href="#i-more"/></svg></button>';
     const als = getAlbums().filter(a => (norm(a.artist) || a.artist) === ar.key || a.songs.some(x => ar.songs.includes(x))), list = ar.songs.slice().sort((a, b) => a.title.localeCompare(b.title, 'es'));
     main.innerHTML = `<div class="plHead">${artFor(ar.cover || { title: ar.name, artist: '' }, 'round')}<div><p>${ar.songs.length} canciones${als.length ? ' · ' + als.length + ' álbum' + (als.length === 1 ? '' : 'es') : ''}</p></div></div>${playBar}
       ${als.length ? `<h2 class="sub">Álbumes</h2><div class="alGrid row1">${als.map(albumCard).join('')}</div>` : ''}<h2 class="sub">Canciones</h2>${songList(list, ar.name)}`;
+  } else if (view.tab === 'genres') {
+    $('#viewTitle').textContent = 'Géneros';
+    const gs = getGenres();
+    main.innerHTML = gs.length ? `<p class="count">Se clasifican solos según el archivo o el artista. Toca los ··· de una canción, álbum o artista para cambiarlo.</p>
+      <div class="gGrid">${gs.map(g => { const h = g.key === '_none' ? 260 : hash(g.key) % 360, c = g.songs.find(x => x.cover);
+        return `<button class="gTile${g.key === '_none' ? ' none' : ''}" data-g="${esc(g.key)}" style="--h:${h}"><b>${esc(g.name)}</b><small>${g.songs.length} canci${g.songs.length === 1 ? 'ón' : 'ones'} · ${g.artists} artista${g.artists === 1 ? '' : 's'}</small>
+        ${c ? artFor(c).replace('class="art ', 'class="art tilt ') : ''}</button>`; }).join('')}</div>`
+      : `<div class="empty"><h2>Aún no hay géneros</h2><p>Aparecen solos cuando agregas canciones.</p>${addBtn}</div>`;
+  } else if (view.tab === 'genre') {
+    const g = getGenres().find(x => x.key === view.key); if (!g) { view = { tab: 'genres' }; return render(); }
+    $('#viewTitle').innerHTML = backBtn(g.name);
+    top.innerHTML = g.key === '_none' ? '' : '<button class="icon" data-act="gMenu" aria-label="Opciones"><svg><use href="#i-more"/></svg></button>';
+    const arts = getArtists().filter(a => a.songs.some(x => g.songs.includes(x)));
+    main.innerHTML = `<p class="count">${g.songs.length} canciones · ${arts.length} artista${arts.length === 1 ? '' : 's'}${g.key === '_none' ? ' · toca los ··· de cada canción para darle género' : ''}</p>${playBar}
+      <div class="chips">${arts.map(a => `<button class="chip" data-act="toArtist" data-k="${esc(a.key)}">${artFor(a.cover || { title: a.name, artist: '' }, 'round sm')}${esc(a.name)}</button>`).join('')}</div>
+      ${songList(g.songs.slice().sort((a, b) => mainArtist(a).localeCompare(mainArtist(b), 'es') || a.title.localeCompare(b.title, 'es')), g.name)}`;
   } else if (view.tab === 'playlists') {
     $('#viewTitle').textContent = 'Playlists';
     top.innerHTML = '<button class="icon" data-act="newPl" aria-label="Nueva playlist"><svg><use href="#i-plus"/></svg></button>';
@@ -626,7 +695,7 @@ function render() {
       }).join('')}</ul>
       ${pl.items.length ? '' : `<div class="empty"><h2>Playlist vacía</h2><p>Agrega canciones de tu biblioteca o pega una lista.</p></div>`}`;
   } else {
-    $('#viewTitle').textContent = 'Ayuda';
+    $('#viewTitle').innerHTML = backBtn('Ayuda');
     main.innerHTML = helpHTML();
     storageInfo();
   }
@@ -641,6 +710,8 @@ function helpHTML() {
   <li>Se copian dentro de la app: ya puedes borrarlas de Archivos si quieres liberar espacio.</li></ol>
   <h2>Álbumes y artistas</h2>
   <p>Se arman solos con los datos de cada canción. Si una canción no trae álbum, toca sus <b>···</b> → <b>Crear álbum con esta canción</b>, o en Álbumes toca <b>Crear álbum</b> y elige varias canciones. Desde los <b>···</b> de un álbum puedes cambiarle nombre, artista y portada a todas sus canciones a la vez.</p>
+  <h2>Géneros</h2>
+  <p>Cada canción toma el género que trae el archivo. Si no trae, lo copia de otras canciones del mismo álbum o artista, y si tampoco hay, usa el género conocido del artista (ya vienen los de tu Metal Mix). Para cambiarlo: <b>···</b> de una canción, de un álbum o de un artista → <b>Cambiar género</b>. Lo que elijas tú tiene prioridad y se copia a las demás canciones de ese artista.</p>
   <h2>Portadas</h2>
   <p>Si tu canción ya trae portada, aparece sola. Si no, toca los <b>···</b> de la canción y elige <b>Poner portada</b> para escoger una foto o captura de tu galería. Si la canción tiene álbum, puedes ponerla a todo el álbum de una vez. Las playlists también: <b>···</b> arriba a la derecha → <b>Poner portada</b>.</p>
   <h2>Tus playlists de Spotify</h2>
@@ -672,10 +743,20 @@ document.addEventListener('click', async e => {
     else if (act === 'shuffleAll') playQueue(songs.map(s => s.id), null, 'Canciones', true);
     else if (act === 'newPl') newPlaylist();
     else if (act === 'importList') importListDialog();
-    else if (act === 'back') { view = { tab: view.tab === 'playlist' ? 'playlists' : view.tab === 'artist' ? 'artists' : view.back === 'artist' ? 'artist' : 'albums', key: view.artistKey }; editMode = false; render(); scrollTo(0, 0); }
+    else if (act === 'back') { view = view.from ? view.from : { tab: { playlist: 'playlists', artist: 'artists', genre: 'genres', help: 'songs' }[view.tab] || (view.back === 'artist' ? 'artist' : 'albums'), key: view.artistKey }; editMode = false; render(); scrollTo(0, 0); }
     else if (act === 'newAl') createAlbum();
     else if (act === 'alMenu') { const al = getAlbums().find(a => a.key === view.key); if (al) albumMenu(al); }
-    else if (act === 'toArtist') { view = { tab: 'artist', key: e.target.closest('[data-k]').dataset.k }; render(); scrollTo(0, 0); }
+    else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
+    else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
+      const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
+      if (a === 'ren') { const n = await askText('Nombre del género', 'Todas sus canciones cambian a este nombre.', g.name); if (n) { await setGenre(g.songs, n); view.key = genreKey(n); render(); } }
+      else if (a === 'pl') { const p = { id: uid(), name: g.name, items: g.songs.map(x => ({ songId: x.id, title: x.title, artist: x.artist })), created: Date.now() }; playlists.push(p); await DB.put('playlists', p); toast('Playlist creada'); }
+      else if (a === 'auto') { await setGenre(g.songs, '_auto'); } }
+    else if (act === 'arMenu') { const ar = getArtists().find(x => x.key === view.key); if (!ar) return;
+      const a = await choose(ar.name, [{ label: 'Cambiar género del artista', value: 'genre' }, { label: 'Crear playlist con este artista', value: 'pl' }]);
+      if (a === 'genre') setGenre(ar.songs, await pickGenre('Género de ' + ar.name, ar.songs[0].genre));
+      else if (a === 'pl') { const p = { id: uid(), name: ar.name, items: ar.songs.map(x => ({ songId: x.id, title: x.title, artist: x.artist })), created: Date.now() }; playlists.push(p); await DB.put('playlists', p); toast('Playlist creada'); } }
+    else if (act === 'toArtist') { view = { tab: 'artist', key: e.target.closest('[data-k]').dataset.k, from: view.tab === 'genre' ? { ...view } : null }; render(); scrollTo(0, 0); }
     else if (act === 'listPlay' || act === 'listShuffle') { const l = $('#songList'); if (l) playQueue(l._ids, null, l._label, act === 'listShuffle'); }
     else if (act === 'plMenu') playlistMenu(pl);
     else if (act === 'doneEdit') { editMode = false; render(); }
@@ -685,7 +766,9 @@ document.addEventListener('click', async e => {
   }
   const card = e.target.closest('.alCard');
   if (card && !e.target.closest('dialog')) { view = view.tab === 'artist' ? { tab: 'album', key: card.dataset.al, back: 'artist', artistKey: view.key } : { tab: 'album', key: card.dataset.al, back: 'albums' }; render(); scrollTo(0, 0); return; }
+  const gt0 = e.target.closest('.gTile'); if (gt0 && !e.target.closest('dialog')) { view = { tab: 'genre', key: gt0.dataset.g }; render(); scrollTo(0, 0); return; }
   const row = e.target.closest('.row'); if (!row || e.target.closest('dialog')) return;
+  const gt = e.target.closest('.gTile'); if (gt && !e.target.closest('dialog')) { view = { tab: 'genre', key: gt.dataset.g }; render(); scrollTo(0, 0); return; }
   if (row.dataset.ar) { view = { tab: 'artist', key: row.dataset.ar }; render(); scrollTo(0, 0); return; }
   if (row.dataset.pl) { view = { tab: 'playlist', id: row.dataset.pl }; render(); scrollTo(0, 0); return; }
   if (pl && row.dataset.k != null) {
@@ -711,7 +794,7 @@ document.addEventListener('click', async e => {
     songs = await DB.all('songs'); playlists = (await DB.all('playlists')).sort((a, b) => a.created - b.created);
     for (const s of songs) byId.set(s.id, s); sortSongs();
   } catch (e) { $('#main').innerHTML = '<div class="empty"><h2>No se pudo abrir tu biblioteca</h2><p>Abre la app desde su ícono en la pantalla de inicio, no en modo privado.</p></div>'; return; }
-  render(); restoreState();
+  await inferGenres(); render(); restoreState();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 }
