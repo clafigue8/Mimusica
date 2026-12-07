@@ -16,9 +16,12 @@ function toast(msg, ms = 2400) { const t = $('#toast'); t.textContent = msg; t.h
 const DB = (() => {
   let p;
   const open = () => p || (p = new Promise((res, rej) => {
-    const r = indexedDB.open('mimusica', 1);
+    const r = indexedDB.open('mimusica', 2);
     r.onupgradeneeded = () => { const d = r.result;
-      d.createObjectStore('songs', { keyPath: 'id' }); d.createObjectStore('files'); d.createObjectStore('playlists', { keyPath: 'id' }); };
+      const has = n => d.objectStoreNames.contains(n);
+      if (!has('songs')) d.createObjectStore('songs', { keyPath: 'id' }); if (!has('files')) d.createObjectStore('files');
+      if (!has('playlists')) d.createObjectStore('playlists', { keyPath: 'id' });
+      if (!has('pending')) d.createObjectStore('pending', { keyPath: 'id' }); };   // datos de un respaldo ligero esperando su canción
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   }));
   const tx = async (store, mode, fn) => { const d = await open(); return new Promise((res, rej) => {
@@ -117,7 +120,7 @@ const getDuration = blob => new Promise(res => {
 });
 
 /* ---------- estado ---------- */
-let songs = [], playlists = [];
+let songs = [], playlists = [], pending = [];
 const byId = new Map();
 const coverURL = new Map();
 let view = { tab: 'songs' }, query = '', editMode = false;
@@ -150,8 +153,10 @@ function plArt(pl, cls = '') {
   return artFor(first || { title: pl.name, artist: '' }, cls);
 }
 // Elige una foto, la recorta cuadrada y la reduce para no ocupar espacio
-const imgPick = () => { const i = $('#imgPick'); i.value = ''; i.click(); };
-const waitImage = () => new Promise(res => { const i = $('#imgPick');
+let imgWait = null;
+const imgPick = () => { const i = $('#imgPick'); i.value = ''; imgWait = imgPromise(); i.click(); };   // escucha antes de abrir el selector
+const waitImage = () => imgWait || Promise.resolve(null);
+const imgPromise = () => new Promise(res => { const i = $('#imgPick');
   i.oncancel = () => res(null);
   i.onchange = async () => { const f = i.files[0]; if (!f) return res(null);
     try { const img = await new Promise((ok, ko) => { const im = new Image(); im.onload = () => ok(im); im.onerror = ko; im.src = URL.createObjectURL(f); });
@@ -585,6 +590,118 @@ function syncLyrics(force) {
   box.scrollTo({ top: el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2, behavior: force ? 'auto' : 'smooth' });
 }
 
+/* ---------- respaldo ---------- */
+// Un archivo .mimusica = encabezado + datos (JSON) + portadas + (opcional) audio. Si es muy grande se parte en varios.
+const MAGIC = 'MIMUSICA-RESPALDO-1\n', PART_LIMIT = 400 * 1048576;
+const LAST_BK = 'mm-lastBackup';
+const mb = n => n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : Math.max(1, Math.round(n / 1048576)) + ' MB';
+function packPart(meta, blobs) {
+  let off = 0; const index = blobs.map(b => { const len = b.data.byteLength ?? b.data.size, e = { key: b.key, off, len, type: b.type || '' }; off += len; return e; });
+  const json = new TextEncoder().encode(JSON.stringify({ ...meta, index }));
+  return new Blob([MAGIC, String(json.length).padStart(12, '0'), json, ...blobs.map(b => b.data)], { type: 'application/octet-stream' });
+}
+async function buildBackup(withAudio) {
+  toast('Preparando respaldo…', 0);
+  for (const x of songs) if (!x.fp) { const buf = await DB.get('files', x.id); if (buf) { x.fp = await fingerprint(new Blob([buf])); await DB.put('songs', x); } }
+  const covers = [], seen = new Map();
+  const ref = blob => { if (!blob) return undefined; if (!seen.has(blob)) { const k = 'c' + seen.size; seen.set(blob, k); covers.push({ key: k, data: blob, type: blob.type }); } return seen.get(blob); };
+  const metaSongs = songs.map(({ cover, ...m }) => ({ ...m, coverRef: ref(cover) }));
+  const metaPls = playlists.map(({ cover, ...p }) => ({ ...p, coverRef: ref(cover) }));
+  const day = new Date(), stamp = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+  const base = { v: 1, app: 'Mi Música', created: Date.now(), playlists: metaPls };
+  if (!withAudio) return [{ blob: packPart({ ...base, songs: metaSongs }, covers), name: `MiMusica-respaldo-ligero-${stamp}.mimusica` }];
+  const groups = [[]]; let size = 0;      // reparte las canciones en partes de ~400 MB
+  for (const m of metaSongs) { if (size + (m.size || 0) > PART_LIMIT && groups.at(-1).length) { groups.push([]); size = 0; } groups.at(-1).push(m); size += m.size || 0; }
+  const parts = [];
+  for (let g = 0; g < groups.length; g++) {
+    const audio = [];
+    for (const m of groups[g]) { toast(`Preparando respaldo: ${metaSongs.indexOf(m) + 1} de ${metaSongs.length}…`, 0); const buf = await DB.get('files', m.id); if (buf) audio.push({ key: 'f' + m.id, data: buf, type: m.type }); }
+    const ids = new Set(audio.map(a => a.key.slice(1)));
+    const ms = metaSongs.map(m => ids.has(m.id) ? { ...m, fileRef: 'f' + m.id } : m);
+    parts.push({ blob: packPart({ ...base, part: g + 1, parts: groups.length, songs: ms }, [...covers, ...audio]),
+      name: `MiMusica-respaldo-${stamp}${groups.length > 1 ? `-parte${g + 1}de${groups.length}` : ''}.mimusica` });
+  }
+  return parts;
+}
+function offerSave(parts, withAudio) {
+  $('#toast').hidden = true;
+  const total = parts.reduce((t, p) => t + p.blob.size, 0);
+  const files = parts.map(p => new File([p.blob], p.name, { type: 'application/octet-stream' }));
+  let canShare = false; try { canShare = !!(navigator.canShare && navigator.canShare({ files: [files[0]] })); } catch {}
+  return openDialog(`<h3>Tu respaldo está listo</h3>
+    <p>${withAudio ? `Incluye ${songs.length} canciones` : 'Respaldo ligero (sin el audio)'}, ${playlists.length} playlist${playlists.length === 1 ? '' : 's'}, portadas y letras · ${mb(total)}.</p>
+    <p>Toca <b>Guardar</b> y elige <b>«Guardar en Archivos»</b> → <b>iCloud Drive</b>. Así lo conservas aunque borres la app o cambies de iPhone.</p>
+    <div class="choices">${parts.map((p, i) => `<button type="button" data-save="${i}">Guardar${parts.length > 1 ? ` parte ${i + 1} de ${parts.length}` : ''} · ${mb(p.blob.size)}</button>`).join('')}</div>
+    <div class="dlgBtns"><button class="pill acc" value="ok">Listo</button></div>`,
+    f => { for (const b of f.querySelectorAll('[data-save]')) b.onclick = () => {
+      const file = files[+b.dataset.save];
+      const done = () => { b.textContent = '✓ Guardado · ' + file.name; try { localStorage.setItem(LAST_BK, Date.now()); } catch {} };
+      const download = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; document.body.append(a); a.click(); a.remove(); done(); };
+      if (canShare) navigator.share({ files: [file] }).then(done).catch(e => { if (e && e.name !== 'AbortError') download(); });
+      else download();
+    }; });
+}
+async function backupMenu() {
+  if (!songs.length && !playlists.length) { toast('Aún no hay nada que respaldar'); return; }
+  const full = songs.reduce((t, x) => t + (x.size || 0), 0);
+  const v = await choose('Hacer respaldo', [
+    { label: `Completo, con canciones (~${mb(full)})`, value: 'full' },
+    { label: 'Ligero, sin canciones (pesa poco: portadas, letras, playlists y tus cambios)', value: 'light' }]);
+  if (!v) return;
+  try { const parts = await buildBackup(v === 'full'); await offerSave(parts, v === 'full'); }
+  catch (e) { console.error(e); toast('No se pudo preparar el respaldo. Prueba con el ligero o libera espacio.', 4500); }
+}
+async function readBackup(file) {
+  const hl = MAGIC.length + 12, head = await file.slice(0, hl).text();
+  if (!head.startsWith(MAGIC)) throw new Error('formato');
+  const n = +head.slice(MAGIC.length), meta = JSON.parse(await file.slice(hl, hl + n).text()), base = hl + n;
+  const get = key => { const e = key && meta.index.find(i => i.key === key); return e ? file.slice(base + e.off, base + e.off + e.len, e.type) : null; };
+  return { meta, get };
+}
+const KEEP = ['title', 'artist', 'album', 'albumArtist', 'track', 'genre', 'genreAuto', 'lyrics'];
+async function restoreBackup(fileList) {
+  const files = [...fileList]; if (!files.length) return;
+  const touched = new Set(), added = new Set(), missing = new Set(); let pls = 0, bad = 0;
+  const idMap = new Map();
+  for (const file of files) {
+    let bk; try { bk = await readBackup(file); } catch { bad++; continue; }
+    const { meta, get } = bk, total = meta.songs.length;
+    for (let i = 0; i < total; i++) { const m = meta.songs[i];
+      toast(`Restaurando ${i + 1} de ${total}…`, 0);
+      const cb = get(m.coverRef), cover = cb ? new Blob([await cb.arrayBuffer()], { type: cb.type || 'image/jpeg' }) : null;
+      let t = byId.get(idMap.get(m.id)) || byId.get(m.id) || songs.find(x => isDup(m, x));
+      if (t) {                                        // ya la tienes: le regreso portada, letra, álbum, género y nombre
+        for (const k of KEEP) if (m[k] !== undefined) t[k] = m[k];
+        if (!t.fp && m.fp) t.fp = m.fp; if (!t.q && m.q) t.q = m.q;
+        if (cover) { t.cover = cover; setCoverURL(t.id, null); }
+        await DB.put('songs', t); idMap.set(m.id, t.id); touched.add(t.id); missing.delete(m.id); continue;
+      }
+      const fb = get(m.fileRef);
+      if (!fb) { if (!idMap.has(m.id)) { missing.add(m.id); const pd = { ...m, cover }; delete pd.coverRef; delete pd.fileRef; pending = pending.filter(x => x.id !== pd.id); pending.push(pd); await DB.put('pending', pd); } continue; }
+      const { coverRef, fileRef, ...rest } = m, x = { ...rest, cover };
+      if (byId.has(x.id)) x.id = uid();
+      await DB.put('files', await fb.arrayBuffer(), x.id); await DB.put('songs', x);
+      songs.push(x); byId.set(x.id, x); idMap.set(m.id, x.id); added.add(x.id); missing.delete(m.id);
+    }
+    for (const p of meta.playlists) {
+      const items = p.items.map(it => { const nid = it.songId && idMap.get(it.songId); return { ...it, songId: nid && byId.has(nid) ? nid : null }; });
+      const cb = get(p.coverRef), cover = cb ? new Blob([await cb.arrayBuffer()], { type: cb.type || 'image/jpeg' }) : null;
+      let pl = playlists.find(x => x.id === p.id);
+      const { coverRef, ...rest } = p;
+      if (pl) Object.assign(pl, rest, { items, cover: cover || pl.cover || null }); else { pl = { ...rest, items, cover }; playlists.push(pl); }
+      setCoverURL('pl' + pl.id, null); await DB.put('playlists', pl); pls++;
+    }
+  }
+  sortSongs(); await autoLink(); await inferGenres(); render(); updateNow(); $('#toast').hidden = true;
+  if (bad && bad === files.length) { toast('Ese archivo no es un respaldo de Mi Música', 4000); return; }
+  const upd = [...touched].filter(id => !added.has(id)).length;
+  openDialog(`<h3>Respaldo restaurado</h3><div class="qSum">
+    <span><b>${added.size}</b>canciones recuperadas</span><span><b>${upd}</b>canciones actualizadas</span><span><b>${playlists.length}</b>playlists</span></div>
+    ${missing.size ? `<p>${missing.size === 1 ? '1 canción' : missing.size + ' canciones'} del respaldo no ${missing.size === 1 ? 'está' : 'están'} en tu teléfono (era un respaldo ligero o falta una parte). En tus playlists quedan marcadas como «Falta»: cuando las vuelvas a agregar, se acomodan solas con su portada y su letra.</p>` : ''}
+    ${bad ? `<p>${bad} archivo${bad === 1 ? '' : 's'} no era${bad === 1 ? '' : 'n'} un respaldo de Mi Música.</p>` : ''}
+    <div class="dlgBtns"><button class="pill acc" value="ok">Listo</button></div>`);
+}
+
 /* ---------- importar canciones ---------- */
 async function importFiles(files) {
   files = [...files]; if (!files.length) return;
@@ -606,6 +723,10 @@ async function importFiles(files) {
       song.q = await audioInfo(f, song.duration, song.cover ? song.cover.size : 0);
       await DB.put('files', buf, song.id);
       await DB.put('songs', song);
+      const pd = pending.find(x => isDup(x, song));        // ¿venía en un respaldo ligero? le regreso sus datos
+      if (pd) { for (const k of KEEP) if (pd[k] !== undefined) song[k] = pd[k]; if (pd.cover) song.cover = pd.cover;
+        for (const pl of playlists) { let ch = false; for (const it of pl.items) if (!it.songId && pl.items && (it.title === pd.title)) { it.songId = song.id; ch = true; } if (ch) await DB.put('playlists', pl); }
+        await DB.put('songs', song); pending = pending.filter(x => x !== pd); await DB.del('pending', pd.id); }
       songs.push(song); byId.set(song.id, song); added++;
     } catch (e) { console.error(e); toast(`No se pudo guardar "${f.name}". ¿Te quedaste sin espacio?`, 4000); await new Promise(r => setTimeout(r, 1500)); }
   }
@@ -912,7 +1033,9 @@ function render() {
     if (!songs.length) { top.innerHTML = '<button class="icon" data-act="help" aria-label="Ayuda"><svg><use href="#i-help"/></svg></button>';
       main.innerHTML = `<div class="empty"><h2>Tu biblioteca está vacía</h2><p>Elige tus archivos de música desde la app Archivos del iPhone. Se guardan aquí y suenan sin internet.</p>${addBtn}</div>`; return; }
     top.innerHTML = '<button class="icon" data-act="help" aria-label="Ayuda"><svg><use href="#i-help"/></svg></button><button class="icon" data-act="addSongs" aria-label="Agregar canciones"><svg><use href="#i-plus"/></svg></button>';
-    main.innerHTML = `<label class="search"><svg><use href="#i-search"/></svg><input type="text" id="q" placeholder="Buscar canción, artista o álbum" value="${esc(query)}"></label>
+    const lastBk = +(localStorage.getItem(LAST_BK) || 0), oldBk = Date.now() - lastBk > 14 * 864e5;
+    main.innerHTML = (oldBk && songs.length >= 3 ? `<div class="bkCard"><span><b>${lastBk ? 'Tu último respaldo tiene más de 2 semanas' : 'Aún no tienes respaldo'}</b><small>Si borras la app, tu música se borra con ella.</small></span><button class="pill acc" data-act="backup">Respaldar</button></div>` : '') +
+      `<label class="search"><svg><use href="#i-search"/></svg><input type="text" id="q" placeholder="Buscar canción, artista o álbum" value="${esc(query)}"></label>
       <div class="bar"><button class="pill acc" data-act="playAll"><svg><use href="#i-play"/></svg>Reproducir</button><button class="pill" data-act="shuffleAll"><svg><use href="#i-shuffle"/></svg>Aleatorio</button></div>
       <p class="count" id="songCount"></p><ul class="list" id="songList"></ul>`;
     $('#q').oninput = e => { query = e.target.value; renderSongs(); };
@@ -1007,6 +1130,12 @@ function helpHTML() {
   <p>Si tu canción ya trae portada, aparece sola. Si no, toca los <b>···</b> de la canción y elige <b>Poner portada</b> para escoger una foto o captura de tu galería. Si la canción tiene álbum, puedes ponerla a todo el álbum de una vez. Las playlists también: <b>···</b> arriba a la derecha → <b>Poner portada</b>.</p>
   <h2>Tus playlists de Spotify</h2>
   <p>En Playlists toca <b>Importar lista de Spotify</b> y pega la lista de canciones (o el archivo .csv de exportify.net). Las canciones que ya tengas se acomodan solas; las que falten quedan marcadas para que las consigas. Cuando las agregues, entran solas en su lugar.</p>
+  <h2>Respaldo</h2>
+  <p>Guarda tu biblioteca en un archivo dentro de Archivos o iCloud Drive. Si borras la app, cambias el ícono o cambias de iPhone, con <b>Restaurar</b> recuperas todo.</p>
+  <ul><li><b>Completo:</b> incluye tus canciones. Pesa lo mismo que tu música; si es muy grande se parte en varios archivos.</li>
+  <li><b>Ligero:</b> sin el audio; pesa poco. Guarda portadas, letras, álbumes, géneros, playlists y tus cambios. Después de volver a agregar tus canciones, restáuralo y todo se reacomoda.</li></ul>
+  <p class="count" style="padding:0">${(t => t ? 'Último respaldo: ' + new Date(t).toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' }) : 'Aún no has hecho ningún respaldo.')(+(localStorage.getItem(LAST_BK) || 0))}</p>
+  <div class="bar" style="padding:0"><button class="pill acc" data-act="backup">Hacer respaldo</button><button class="pill" data-act="restore">Restaurar respaldo</button></div>
   <h2>Canciones repetidas</h2>
   <p>La app no deja subir una canción que ya tienes, aunque el archivo tenga otro nombre o diga «Remastered». Si quieres revisar tu biblioteca:</p>
   <button class="pill acc" data-act="findDups">Buscar y borrar repetidas</button>
@@ -1035,6 +1164,7 @@ async function storageInfo() {
 /* ---------- eventos ---------- */
 $('.tabs').onclick = e => { const b = e.target.closest('button'); if (!b) return; view = { tab: b.dataset.tab }; editMode = false; query = ''; render(); scrollTo(0, 0); };
 $('#filePick').onchange = e => { importFiles(e.target.files); e.target.value = ''; };
+$('#bkPick').onchange = e => { const f = [...e.target.files]; e.target.value = ''; restoreBackup(f); };
 document.addEventListener('click', async e => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   const pl = view.tab === 'playlist' && playlists.find(p => p.id === view.id);
@@ -1051,6 +1181,8 @@ document.addEventListener('click', async e => {
     else if (act === 'qReport') qualityReport();
     else if (act === 'netCovers') askCovers(songs);
     else if (act === 'netLyrics') fetchAllLyrics();
+    else if (act === 'backup') backupMenu();
+    else if (act === 'restore') { const i = $('#bkPick'); i.value = ''; i.click(); }
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
       const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
@@ -1096,7 +1228,7 @@ document.addEventListener('click', async e => {
 /* ---------- inicio ---------- */
 (async () => {
   try {
-    songs = await DB.all('songs'); playlists = (await DB.all('playlists')).sort((a, b) => a.created - b.created);
+    songs = await DB.all('songs'); pending = await DB.all('pending'); playlists = (await DB.all('playlists')).sort((a, b) => a.created - b.created);
     for (const s of songs) byId.set(s.id, s); sortSongs();
   } catch (e) { $('#main').innerHTML = '<div class="empty"><h2>No se pudo abrir tu biblioteca</h2><p>Abre la app desde su ícono en la pantalla de inicio, no en modo privado.</p></div>'; return; }
   await inferGenres(); render(); restoreState();
