@@ -124,3 +124,13 @@ dialog textarea{min-height:150px;resize:vertical}
 .art.grid{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;place-items:stretch;background:var(--bg3)}
 .art.grid>span{background:center/cover no-repeat;display:block;width:100%;height:100%}
 .art.grid>span svg{display:none}
+.alGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:18px 14px;padding:4px 16px 8px}
+.alGrid.row1{grid-auto-flow:column;grid-template-columns:none;grid-auto-columns:150px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:12px}
+.alCard{display:flex;flex-direction:column;gap:2px;text-align:left;scroll-snap-align:start}
+.alCard .art{width:100%;height:auto;aspect-ratio:1;border-radius:12px;margin-bottom:6px}
+.alCard b{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.alCard small{color:var(--mute);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.art.round{border-radius:50%!important}
+.sub{font-size:20px;margin:18px 18px 10px}
+.link{color:var(--acc);cursor:pointer}
+.tabs button{font-size:10.5px}

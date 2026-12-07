@@ -60,7 +60,7 @@ async function readTags(file) {
     const v22 = ver === 2, hl = v22 ? 6 : 10, il = v22 ? 3 : 4;
     let p = 0;
     if (!v22 && h[5] & 0x40) p = ver === 4 ? ss32(b, 0) : be32(b, 0) + 4;
-    const map = { TIT2: 'title', TT2: 'title', TPE1: 'artist', TP1: 'artist', TALB: 'album', TAL: 'album' };
+    const map = { TIT2: 'title', TT2: 'title', TPE1: 'artist', TP1: 'artist', TALB: 'album', TAL: 'album', TPE2: 'albumArtist', TP2: 'albumArtist', TRCK: 'track', TRK: 'track' };
     while (p + hl <= b.length) {
       const id = String.fromCharCode(...b.subarray(p, p + il));
       if (!/^[A-Z0-9]+$/.test(id)) break;
@@ -97,6 +97,7 @@ async function readMP4(file) {
     const d = find(moov, a, z, 'data'); if (!d) return;
     const type = be32(moov, d[0]) & 0xffffff, payload = moov.subarray(d[0] + 8, d[1]);
     if (map[t] && !out[map[t]]) out[map[t]] = new TextDecoder('utf-8').decode(payload).trim();
+    else if (t === 'trkn' && payload.length >= 4) out.track = String(payload[2] << 8 | payload[3]);
     else if (t === 'covr' && !out.cover) out.cover = new Blob([payload.slice()], { type: type === 14 ? 'image/png' : 'image/jpeg' });
   });
   if (!out.artist && out.artist2) out.artist = out.artist2; delete out.artist2;
@@ -159,6 +160,58 @@ async function setSongCover(s, blob) {
   if (blob && group.length > 1 && await confirmBox('¿Para todo el álbum?', `Usar esta portada en las ${group.length} canciones de «${s.album}».`, 'Sí, a todas')) targets = group;
   for (const x of targets) { x.cover = blob; setCoverURL(x.id, null); await DB.put('songs', x); }
   render(); if (targets.includes(cur())) updateNow(); toast(blob ? 'Portada lista' : 'Portada quitada');
+}
+/* álbumes y artistas: se arman solos con los datos de cada canción */
+const firstArtist = t => ((t || '').split(/\s*(?:,|;|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0] || '').trim() || 'Artista desconocido';
+const mainArtist = s => firstArtist(s.artist);                 // artista de la canción
+const albArtist = s => s.albumArtist || firstArtist(s.artist);  // artista del álbum ("Varios artistas" en recopilaciones)
+const albumKey = s => norm(s.album) + '|' + norm(albArtist(s));
+const byTrack = (a, b) => (a.track || 999) - (b.track || 999) || a.title.localeCompare(b.title, 'es');
+function getAlbums() {
+  const m = new Map();
+  for (const x of songs) if (x.album) { const k = albumKey(x);
+    if (!m.has(k)) m.set(k, { key: k, name: x.album, artist: albArtist(x), songs: [] }); m.get(k).songs.push(x); }
+  const list = [...m.values()]; for (const a of list) { a.songs.sort(byTrack); a.cover = a.songs.find(x => x.cover); }
+  return list.sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+}
+function getArtists() {
+  const m = new Map();
+  for (const x of songs) { const n = mainArtist(x), k = norm(n) || n;
+    if (!m.has(k)) m.set(k, { key: k, name: n, songs: [] }); m.get(k).songs.push(x); }
+  const list = [...m.values()];
+  for (const a of list) { a.cover = a.songs.find(x => x.cover); a.albums = new Set(a.songs.filter(x => x.album).map(x => norm(x.album))).size; }
+  return list.sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+}
+const albumCard = a => `<button class="alCard" data-al="${esc(a.key)}">${artFor(a.cover || { title: a.name, artist: a.artist })}<b>${esc(a.name)}</b><small>${esc(a.artist)}</small></button>`;
+async function editAlbumSongs(list, fn) { for (const x of list) { fn(x); await DB.put('songs', x); } sortSongs(); render(); if (list.includes(cur())) updateNow(); }
+async function createAlbum(preset = []) {
+  const name = await askText('Crear álbum', 'Nombre del álbum', '', 'Siguiente'); if (!name) return;
+  const guess = preset[0] ? mainArtist(preset[0]) : '';
+  const artist = await askText('Artista del álbum', 'Déjalo vacío si cada canción tiene su propio artista.', guess, 'Siguiente'); if (artist === null && !guess) {}
+  const ids = preset.length ? preset.map(x => x.id) : await pickSongs('Canciones de «' + name + '»'); if (!ids.length) return;
+  const list = ids.map(id => byId.get(id)).filter(Boolean);
+  const various = new Set(list.map(x => norm(mainArtist(x)))).size > 1;
+  await editAlbumSongs(list, x => { x.album = name; x.albumArtist = artist || (various ? 'Varios artistas' : ''); if (!x.artist && artist) x.artist = artist; });
+  const k = albumKey(list[0]); const pic = await choose('¿Le pones portada?', [{ label: 'Elegir foto', value: 'p', photo: true }, { label: 'Después', value: 'n' }]);
+  if (pic === 'p') { const b = await waitImage(); if (b) await editAlbumSongs(list, x => { x.cover = b; setCoverURL(x.id, null); }); }
+  view = { tab: 'album', key: k, back: 'albums' }; render(); toast(`Álbum creado con ${list.length} canciones`);
+}
+async function albumMenu(al) {
+  const a = await choose(al.name, [
+    { label: 'Agregar canciones a este álbum', value: 'add' },
+    { label: 'Cambiar portada (desde Fotos)', value: 'cover', photo: true },
+    { label: 'Cambiar nombre del álbum', value: 'ren' }, { label: 'Cambiar artista del álbum', value: 'art' },
+    { label: 'Crear playlist con este álbum', value: 'pl' },
+    { label: 'Deshacer álbum (las canciones se quedan)', value: 'del', danger: true }]);
+  if (a === 'add') { const ids = await pickSongs('Agregar a «' + al.name + '»', new Set(al.songs.map(x => x.id)));
+    if (ids.length) await editAlbumSongs(ids.map(id => byId.get(id)), x => { x.album = al.name; x.albumArtist = al.artist === 'Artista desconocido' ? '' : al.artist; if (!x.artist && x.albumArtist !== 'Varios artistas') x.artist = al.artist; }); }
+  else if (a === 'cover') { const b = await waitImage(); if (b) { await editAlbumSongs(al.songs, x => { x.cover = b; setCoverURL(x.id, null); }); toast('Portada lista'); } }
+  else if (a === 'ren') { const n = await askText('Nombre del álbum', '', al.name); if (n) { await editAlbumSongs(al.songs, x => { x.album = n; }); view.key = albumKey(al.songs[0]); render(); } }
+  else if (a === 'art') { const n = await askText('Artista del álbum', '', al.artist); if (n) { await editAlbumSongs(al.songs, x => { x.albumArtist = n; if (!x.artist) x.artist = n; }); view.key = albumKey(al.songs[0]); render(); } }
+  else if (a === 'pl') { const p = { id: uid(), name: al.name, items: al.songs.map(x => ({ songId: x.id, title: x.title, artist: x.artist })), created: Date.now() };
+    playlists.push(p); await DB.put('playlists', p); toast('Playlist creada'); }
+  else if (a === 'del') { if (await confirmBox('¿Deshacer álbum?', `Las ${al.songs.length} canciones se quedan en tu biblioteca, solo pierden el nombre del álbum.`, 'Deshacer')) {
+    await editAlbumSongs(al.songs, x => { x.album = ''; x.albumArtist = ''; }); view = { tab: 'albums' }; render(); } }
 }
 const sortSongs = () => songs.sort((a, b) => a.title.localeCompare(b.title, 'es', { sensitivity: 'base' }));
 
@@ -224,7 +277,7 @@ async function importFiles(files) {
       if (songs.some(s => s.size === f.size && s.title === title && s.artist === artist)) { skipped++; continue; }
       const buf = await f.arrayBuffer();
       const type = f.type || (/\.m4a$/i.test(f.name) ? 'audio/mp4' : 'audio/mpeg');
-      const song = { id: uid(), title, artist, album: tags.album || '', cover: tags.cover || null, size: f.size, type,
+      const song = { id: uid(), title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, cover: tags.cover || null, size: f.size, type,
         duration: await getDuration(new Blob([buf], { type })), added: Date.now() };
       await DB.put('files', buf, song.id);
       await DB.put('songs', song);
@@ -281,7 +334,8 @@ async function autoLink(onlyPl) {
   let n = 0;
   for (const pl of onlyPl ? [onlyPl] : playlists) {
     const used = new Set(pl.items.filter(x => x.songId).map(x => x.songId)); let ch = false;
-    for (const it of pl.items) if (!it.songId) { const s = findSong(it, used); if (s) { it.songId = s.id; used.add(s.id); n++; ch = true; } }
+    for (const it of pl.items) if (!it.songId) { const s = findSong(it, used); if (s) { it.songId = s.id; used.add(s.id); n++; ch = true;
+      if ((!s.album && it.album) || (!s.artist && it.artist)) { s.album = s.album || it.album || ''; s.artist = s.artist || it.artist; await DB.put('songs', s); } } }
     if (ch) await DB.put('playlists', pl);
   }
   return n;
@@ -425,9 +479,14 @@ seek.onchange = () => { const d = audio.duration || 0; if (d) audio.currentTime 
 async function songMenu(s) {
   const a = await choose(s.title, [
     { label: 'Agregar a una playlist', value: 'add' }, { label: 'Reproducir después', value: 'next' },
+    ...(s.album ? [{ label: 'Ir al álbum «' + s.album + '»', value: 'goal' }] : [{ label: 'Crear álbum con esta canción', value: 'mkal' }]),
+    { label: 'Ir al artista ' + mainArtist(s), value: 'goar' },
     { label: s.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
     ...(s.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
+  if (a === 'goal') { view = { tab: 'album', key: albumKey(s), back: 'albums' }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
+  if (a === 'goar') { view = { tab: 'artist', key: norm(mainArtist(s)) || mainArtist(s) }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
+  if (a === 'mkal') return createAlbum([s]);
   if (a === 'cover') { const b = await waitImage(); if (b) await setSongCover(s, b); return; }
   if (a === 'nocover') { await setSongCover(s, null); return; }
   if (a === 'add') {
@@ -495,11 +554,16 @@ function renderSongs() {
   const q = norm(query), list = q ? songs.filter(s => norm(s.title + ' ' + s.artist + ' ' + s.album).includes(q)) : songs;
   $('#songList').innerHTML = list.map((s, i) => songRow(s, i)).join('');
   $('#songCount').textContent = q ? `${list.length} de ${songs.length} canciones` : `${songs.length} canciones · ${fmt(songs.reduce((t, s) => t + (s.duration || 0), 0) / 60).replace(':', ' h ')} min`;
-  $('#songList')._ids = list.map(s => s.id);
+  $('#songList')._ids = list.map(s => s.id); $('#songList')._label = 'Canciones';
 }
 function render() {
   const main = $('#main'), top = $('#topActions');
-  for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('on', b.dataset.tab === (view.tab === 'playlist' ? 'playlists' : view.tab));
+  const tabOf = { playlist: 'playlists', album: view.back || 'albums', artist: 'artists' }[view.tab] || view.tab;
+  for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('on', b.dataset.tab === tabOf);
+  const backBtn = t => `<button class="icon" data-act="back" aria-label="Atrás" style="margin-left:-12px;vertical-align:middle"><svg><use href="#i-back"/></svg></button>${esc(t)}`;
+  const songList = (list, label, num) => { setTimeout(() => { const l = $('#songList'); if (l) { l._ids = list.map(x => x.id); l._label = label; } });
+    return `<ul class="list" id="songList">${list.map((x, i) => songRow(x, i, num ? `<span class="num">${i + 1}</span>` : '')).join('')}</ul>`; };
+  const playBar = `<div class="bar"><button class="pill acc" data-act="listPlay"><svg><use href="#i-play"/></svg>Reproducir</button><button class="pill" data-act="listShuffle"><svg><use href="#i-shuffle"/></svg>Aleatorio</button></div>`;
   top.innerHTML = '';
   if (view.tab === 'songs') {
     $('#viewTitle').textContent = 'Canciones';
@@ -510,6 +574,32 @@ function render() {
       <p class="count" id="songCount"></p><ul class="list" id="songList"></ul>`;
     $('#q').oninput = e => { query = e.target.value; renderSongs(); };
     renderSongs();
+  } else if (view.tab === 'albums') {
+    $('#viewTitle').textContent = 'Álbumes';
+    top.innerHTML = '<button class="icon" data-act="newAl" aria-label="Crear álbum"><svg><use href="#i-plus"/></svg></button>';
+    const al = getAlbums(), loose = songs.filter(x => !x.album).length;
+    main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newAl"><svg><use href="#i-plus"/></svg>Crear álbum</button></div>
+      ${loose && songs.length ? `<p class="count">${loose === 1 ? '1 canción' : loose + ' canciones'} sin álbum. Toca sus ··· → «Crear álbum con esta canción», o usa Crear álbum.</p>` : ''}
+      ${al.length ? `<div class="alGrid">${al.map(albumCard).join('')}</div>` : `<div class="empty"><h2>Aún no hay álbumes</h2><p>Se crean solos cuando tus canciones traen el nombre del álbum. También puedes armarlos tú con Crear álbum.</p></div>`}`;
+  } else if (view.tab === 'album') {
+    const al = getAlbums().find(a => a.key === view.key); if (!al) { view = { tab: 'albums' }; return render(); }
+    $('#viewTitle').innerHTML = backBtn(al.name);
+    top.innerHTML = '<button class="icon" data-act="alMenu" aria-label="Opciones"><svg><use href="#i-more"/></svg></button>';
+    main.innerHTML = `<div class="plHead">${artFor(al.cover || { title: al.name, artist: al.artist })}<div><p><b class="link" data-act="toArtist" data-k="${esc(norm(al.artist) || al.artist)}">${esc(al.artist)}</b></p>
+      <p>${al.songs.length} canciones · ${Math.round(al.songs.reduce((t, x) => t + (x.duration || 0), 0) / 60)} min</p></div></div>${playBar}${songList(al.songs, al.name, true)}`;
+  } else if (view.tab === 'artists') {
+    $('#viewTitle').textContent = 'Artistas';
+    const ar = getArtists();
+    main.innerHTML = ar.length ? `<ul class="list">${ar.map(a => `<li class="row" data-ar="${esc(a.key)}">${artFor(a.cover || { title: a.name, artist: '' }, 'round')}
+      <span class="txt"><b>${esc(a.name)}</b><small>${a.albums ? a.albums + ' álbum' + (a.albums === 1 ? '' : 'es') + ' · ' : ''}${a.songs.length} canci${a.songs.length === 1 ? 'ón' : 'ones'}</small></span>
+      <svg style="color:var(--mute);transform:rotate(180deg)"><use href="#i-back"/></svg></li>`).join('')}</ul>`
+      : `<div class="empty"><h2>Aún no hay artistas</h2><p>Aparecen solos cuando agregas canciones.</p>${addBtn}</div>`;
+  } else if (view.tab === 'artist') {
+    const ar = getArtists().find(a => a.key === view.key); if (!ar) { view = { tab: 'artists' }; return render(); }
+    $('#viewTitle').innerHTML = backBtn(ar.name);
+    const als = getAlbums().filter(a => (norm(a.artist) || a.artist) === ar.key || a.songs.some(x => ar.songs.includes(x))), list = ar.songs.slice().sort((a, b) => a.title.localeCompare(b.title, 'es'));
+    main.innerHTML = `<div class="plHead">${artFor(ar.cover || { title: ar.name, artist: '' }, 'round')}<div><p>${ar.songs.length} canciones${als.length ? ' · ' + als.length + ' álbum' + (als.length === 1 ? '' : 'es') : ''}</p></div></div>${playBar}
+      ${als.length ? `<h2 class="sub">Álbumes</h2><div class="alGrid row1">${als.map(albumCard).join('')}</div>` : ''}<h2 class="sub">Canciones</h2>${songList(list, ar.name)}`;
   } else if (view.tab === 'playlists') {
     $('#viewTitle').textContent = 'Playlists';
     top.innerHTML = '<button class="icon" data-act="newPl" aria-label="Nueva playlist"><svg><use href="#i-plus"/></svg></button>';
@@ -520,7 +610,7 @@ function render() {
       : `<div class="empty"><h2>Aún no tienes playlists</h2><p>Crea una desde cero, o pega la lista de canciones de tu playlist de Spotify para saber cuáles te faltan.</p></div>`);
   } else if (view.tab === 'playlist') {
     const pl = playlists.find(p => p.id === view.id); if (!pl) { view = { tab: 'playlists' }; return render(); }
-    $('#viewTitle').innerHTML = `<button class="icon" data-act="back" aria-label="Atrás" style="margin-left:-12px;vertical-align:middle"><svg><use href="#i-back"/></svg></button>${esc(pl.name)}`;
+    $('#viewTitle').innerHTML = backBtn(pl.name);
     top.innerHTML = '<button class="icon" data-act="plMenu" aria-label="Opciones"><svg><use href="#i-more"/></svg></button>';
     const have = pl.items.filter(x => x.songId && byId.has(x.songId));
     const dur = have.reduce((t, x) => t + (byId.get(x.songId).duration || 0), 0);
@@ -549,6 +639,8 @@ function helpHTML() {
   <ol><li>Guarda tus canciones (MP3 o M4A) en la app <b>Archivos</b>, por ejemplo en una carpeta "Música" de iCloud Drive o "En mi iPhone".</li>
   <li>Aquí toca <b>Agregar canciones</b> y selecciónalas (puedes elegir varias a la vez).</li>
   <li>Se copian dentro de la app: ya puedes borrarlas de Archivos si quieres liberar espacio.</li></ol>
+  <h2>Álbumes y artistas</h2>
+  <p>Se arman solos con los datos de cada canción. Si una canción no trae álbum, toca sus <b>···</b> → <b>Crear álbum con esta canción</b>, o en Álbumes toca <b>Crear álbum</b> y elige varias canciones. Desde los <b>···</b> de un álbum puedes cambiarle nombre, artista y portada a todas sus canciones a la vez.</p>
   <h2>Portadas</h2>
   <p>Si tu canción ya trae portada, aparece sola. Si no, toca los <b>···</b> de la canción y elige <b>Poner portada</b> para escoger una foto o captura de tu galería. Si la canción tiene álbum, puedes ponerla a todo el álbum de una vez. Las playlists también: <b>···</b> arriba a la derecha → <b>Poner portada</b>.</p>
   <h2>Tus playlists de Spotify</h2>
@@ -580,14 +672,21 @@ document.addEventListener('click', async e => {
     else if (act === 'shuffleAll') playQueue(songs.map(s => s.id), null, 'Canciones', true);
     else if (act === 'newPl') newPlaylist();
     else if (act === 'importList') importListDialog();
-    else if (act === 'back') { view = { tab: 'playlists' }; editMode = false; render(); }
+    else if (act === 'back') { view = { tab: view.tab === 'playlist' ? 'playlists' : view.tab === 'artist' ? 'artists' : view.back === 'artist' ? 'artist' : 'albums', key: view.artistKey }; editMode = false; render(); scrollTo(0, 0); }
+    else if (act === 'newAl') createAlbum();
+    else if (act === 'alMenu') { const al = getAlbums().find(a => a.key === view.key); if (al) albumMenu(al); }
+    else if (act === 'toArtist') { view = { tab: 'artist', key: e.target.closest('[data-k]').dataset.k }; render(); scrollTo(0, 0); }
+    else if (act === 'listPlay' || act === 'listShuffle') { const l = $('#songList'); if (l) playQueue(l._ids, null, l._label, act === 'listShuffle'); }
     else if (act === 'plMenu') playlistMenu(pl);
     else if (act === 'doneEdit') { editMode = false; render(); }
     else if (act === 'plPlay' || act === 'plShuffle') playQueue(pl.items.map(x => x.songId).filter(Boolean), null, pl.name, act === 'plShuffle');
     else if (act === 'plAdd') { const ids = await pickSongs('Agregar a ' + pl.name); if (ids.length) { pl.items.push(...ids.map(id => ({ songId: id, title: byId.get(id).title, artist: byId.get(id).artist }))); await DB.put('playlists', pl); render(); } }
     return;
   }
+  const card = e.target.closest('.alCard');
+  if (card && !e.target.closest('dialog')) { view = view.tab === 'artist' ? { tab: 'album', key: card.dataset.al, back: 'artist', artistKey: view.key } : { tab: 'album', key: card.dataset.al, back: 'albums' }; render(); scrollTo(0, 0); return; }
   const row = e.target.closest('.row'); if (!row || e.target.closest('dialog')) return;
+  if (row.dataset.ar) { view = { tab: 'artist', key: row.dataset.ar }; render(); scrollTo(0, 0); return; }
   if (row.dataset.pl) { view = { tab: 'playlist', id: row.dataset.pl }; render(); scrollTo(0, 0); return; }
   if (pl && row.dataset.k != null) {
     const k = +row.dataset.k, it = pl.items[k], mv = e.target.closest('[data-mv]');
@@ -603,7 +702,7 @@ document.addEventListener('click', async e => {
   const s = byId.get(row.dataset.id); if (!s) return;
   if (e.target.closest('.more')) return songMenu(s);
   const ids = $('#songList')?._ids || songs.map(x => x.id);
-  playQueue(ids, ids.indexOf(s.id), 'Canciones');
+  playQueue(ids, ids.indexOf(s.id), $('#songList')?._label || 'Canciones');
 });
 
 /* ---------- inicio ---------- */
