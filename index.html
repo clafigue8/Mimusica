@@ -46,6 +46,7 @@
 <section id="player" class="player" hidden>
   <button class="icon close" id="playerClose" aria-label="Cerrar"><svg><use href="#i-down"/></svg></button>
   <div class="art xl" id="pArt"></div>
+  <div class="lyr" id="lyr"></div>
   <div class="pText"><h2 id="pTitle"></h2><p id="pArtist"></p></div>
   <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Posición">
   <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
@@ -56,6 +57,7 @@
     <button class="icon" id="pNext" aria-label="Siguiente"><svg><use href="#i-next"/></svg></button>
     <button class="icon" id="pRepeat" aria-label="Repetir"><svg><use href="#i-repeat"/></svg><em id="rep1">1</em></button>
   </div>
+  <button class="pill" id="pLyrics" aria-label="Letra"><svg><use href="#i-lyr"/></svg>Letra</button>
   <p class="queueInfo" id="queueInfo"></p>
 </section>
 
@@ -78,6 +80,7 @@
   <symbol id="i-disc" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zm0 6.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4.2"/><path d="M4 20.2c0-3.6 3.6-6.2 8-6.2s8 2.6 8 6.2c0 .5-.4.8-.9.8H4.9c-.5 0-.9-.3-.9-.8z"/></symbol>
   <symbol id="i-genre" viewBox="0 0 24 24"><path d="M3.5 4h7a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm10 0h7a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 7h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zm-10 3.5h7a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-3.5a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="i-lyr" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 6h16M4 11h10M4 16h13M4 21h7"/></symbol>
   <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.4"/><circle cx="12" cy="17.2" r="1.2"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol>

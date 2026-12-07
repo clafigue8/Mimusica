@@ -204,6 +204,7 @@ async function createAlbum(preset = []) {
 async function albumMenu(al) {
   const a = await choose(al.name, [
     { label: 'Agregar canciones a este álbum', value: 'add' },
+    { label: 'Buscar portada en internet', value: 'net' },
     { label: 'Cambiar portada (desde Fotos)', value: 'cover', photo: true },
     { label: 'Cambiar nombre del álbum', value: 'ren' }, { label: 'Cambiar artista del álbum', value: 'art' },
     { label: 'Cambiar género del álbum', value: 'genre' },
@@ -211,6 +212,7 @@ async function albumMenu(al) {
     { label: 'Deshacer álbum (las canciones se quedan)', value: 'del', danger: true }]);
   if (a === 'add') { const ids = await pickSongs('Agregar a «' + al.name + '»', new Set(al.songs.map(x => x.id)));
     if (ids.length) await editAlbumSongs(ids.map(id => byId.get(id)), x => { x.album = al.name; x.albumArtist = al.artist === 'Artista desconocido' ? '' : al.artist; if (!x.artist && x.albumArtist !== 'Varios artistas') x.artist = al.artist; }); }
+  else if (a === 'net') fetchCovers(al.songs, true);
   else if (a === 'cover') { const b = await waitImage(); if (b) { await editAlbumSongs(al.songs, x => { x.cover = b; setCoverURL(x.id, null); }); toast('Portada lista'); } }
   else if (a === 'ren') { const n = await askText('Nombre del álbum', '', al.name); if (n) { await editAlbumSongs(al.songs, x => { x.album = n; }); view.key = albumKey(al.songs[0]); render(); } }
   else if (a === 'art') { const n = await askText('Artista del álbum', '', al.artist); if (n) { await editAlbumSongs(al.songs, x => { x.albumArtist = n; if (!x.artist) x.artist = n; }); view.key = albumKey(al.songs[0]); render(); } }
@@ -469,6 +471,120 @@ async function qualityReport() {
     f => { const b = f.querySelector('#cpyQ'); if (b) b.onclick = () => { try { navigator.clipboard.writeText(text); toast('Lista copiada'); } catch {} }; });
 }
 
+/* ---------- internet: portadas (iTunes) y letras (LRCLIB) ---------- */
+// Solo se usan cuando hay conexión; lo que se descarga se guarda en el teléfono para usarlo sin datos.
+const cleanTitle = t => (t || '').replace(/\s*[(\[](feat|ft|with|con|prod)\.?[^)\]]*[)\]]/ig, '')
+  .replace(/\s+-\s+.*\b(remaster(ed)?|version|versión|live|en vivo|mono|stereo|edit|mix)\b.*$/i, '').trim();
+const cleanAlbum = a => (a || '').replace(/\s+-\s+(Single|EP)$/i, '').trim();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function getJSON(url) {
+  for (let i = 0; i < 2; i++) { const r = await fetch(url); if (r.ok) return r.json(); if (r.status === 404) return null; if (r.status === 403 || r.status === 429) await sleep(4000); else throw new Error(r.status); }
+  return null;
+}
+const itunes = async (term, entity) => (await getJSON(`https://itunes.apple.com/search?country=MX&limit=10&entity=${entity}&term=${encodeURIComponent(term)}`))?.results || [];
+function bestMatch(results, s, byAlbum) {
+  const a = norm(mainArtist(s)), t = norm(cleanTitle(s.title)), al = norm(cleanAlbum(s.album)); let best = null, bs = 0;
+  for (const r of results) { let sc = 0; const ra = norm(r.artistName);
+    if (a && a !== 'artista desconocido' && (ra.includes(a) || a.includes(ra))) sc += 3; else if (a.split(' ').some(w => w.length > 3 && ra.includes(w))) sc += 1;
+    if (byAlbum) { const rc = norm(cleanAlbum(r.collectionName)); sc += rc === al ? 4 : (rc.includes(al) || al.includes(rc)) ? 2 : 0; }
+    else { const rt = norm(cleanTitle(r.trackName)); sc += rt === t ? 4 : (rt && (rt.includes(t) || t.includes(rt))) ? 2 : 0;
+      if (al && norm(r.collectionName).includes(al)) sc += 1; if (/ - (single|ep)$/i.test(r.collectionName || '')) sc -= .5;
+      if (/\b(sides|remix(es)?|live|en vivo|karaoke|tribute|tributo|instrumental)\b/i.test(r.collectionName || '')) sc -= 1.5; }
+    if (sc > bs || (sc === bs && best && (r.releaseDate || '9') < (best.releaseDate || '9'))) { bs = sc; best = r; } }   // a igual puntaje, el lanzamiento original
+  return bs >= 5 ? best : null;
+}
+async function lookupOnline(s) {
+  const art = mainArtist(s) === 'Artista desconocido' ? '' : mainArtist(s);
+  if (s.album) { const r = bestMatch(await itunes(art + ' ' + cleanAlbum(s.album), 'album'), s, true); if (r) return { r, album: true }; await sleep(350); }
+  let r = bestMatch(await itunes(art + ' ' + cleanTitle(s.title), 'song'), s, false); if (r) return { r };
+  await sleep(350); r = bestMatch(await itunes(cleanTitle(s.title), 'song'), s, false);   // por si el artista viene mal escrito
+  return r ? { r } : null;
+}
+async function downloadCover(url) {
+  const r = await fetch(url.replace(/\/\d+x\d+bb\./, '/600x600bb.')); if (!r.ok) throw new Error('img');
+  const b = await r.blob(); if (!/^image\//.test(b.type)) throw new Error('img'); return b;
+}
+// Busca portada de cada álbum (o canción suelta). También completa álbum, número de pista y género si faltan.
+async function fetchCovers(list, replace) {
+  if (!navigator.onLine) { toast('Necesitas internet para buscar portadas'); return; }
+  const units = new Map(); for (const x of list) { const k = x.album ? 'a:' + albumKey(x) : 's:' + x.id; if (!units.has(k)) units.set(k, []); units.get(k).push(x); }
+  const todo = [...units.values()].filter(u => replace || u.some(x => !x.cover)); let ok = 0; const miss = [];
+  if (!todo.length) { toast('Todas tus canciones ya tienen portada'); return; }
+  for (let i = 0; i < todo.length; i++) { const u = todo[i], s = u[0];
+    toast(`Buscando portadas: ${i + 1} de ${todo.length}…`, 0);
+    try { const f = await lookupOnline(s);
+      if (!f) { miss.push(s); continue; }
+      const blob = await downloadCover(f.r.artworkUrl100);
+      for (const x of u) { x.cover = blob; setCoverURL(x.id, null);
+        if (!x.album && f.r.collectionName) { x.album = cleanAlbum(f.r.collectionName);
+          const ca = f.r.collectionArtistName || f.r.artistName; if (!x.albumArtist && ca) x.albumArtist = /various/i.test(ca) ? 'Varios artistas' : ca; }
+        if (!f.album && !x.track && f.r.trackNumber && u.length === 1) x.track = f.r.trackNumber;
+        if (!x.genre && f.r.primaryGenreName) { x.genre = f.r.primaryGenreName; x.genreAuto = false; }
+        await DB.put('songs', x); }
+      ok++;
+    } catch (e) { if (!navigator.onLine) break; miss.push(s); }
+    await sleep(400);
+  }
+  for (const x of songs) if (!x.cover && x.album) { const y = sameAlbum(x).find(z => z.cover); if (y) { x.cover = y.cover; await DB.put('songs', x); } }
+  await inferGenres(); render(); updateNow(); $('#toast').hidden = true;
+  if (!miss.length) { toast(`Listo: ${ok} portada${ok === 1 ? '' : 's'} nueva${ok === 1 ? '' : 's'}`, 3000); return; }
+  openDialog(`<h3>${ok} portada${ok === 1 ? '' : 's'} lista${ok === 1 ? '' : 's'}</h3><p>${miss.length === 1 ? 'Esta no la encontré' : `Estas ${miss.length} no las encontré`}. Revisa que el nombre y el artista estén bien escritos (··· → Editar), o ponle una foto tú (··· → Poner portada).</p>
+    <div class="choices">${miss.map(x => `<label>${artFor(x, 'sm')}<span class="txt"><span>${esc(x.album || x.title)}</span><small>${esc(x.artist || 'Artista desconocido')}</small></span></label>`).join('')}</div>
+    <div class="dlgBtns"><button class="pill acc" value="ok">Entendido</button></div>`);
+}
+async function askCovers(list) {
+  const v = await choose('Portadas de internet', [{ label: 'Solo las que no tienen portada', value: 'missing' }, { label: 'Reemplazar todas (también las que ya tienen)', value: 'all' }]);
+  if (v) fetchCovers(list, v === 'all');
+}
+// Letras
+async function fetchLyrics(s) {
+  const art = mainArtist(s), tt = cleanTitle(s.title), base = 'https://lrclib.net/api/';
+  let d = await getJSON(`${base}get?artist_name=${encodeURIComponent(art)}&track_name=${encodeURIComponent(tt)}${s.duration ? '&duration=' + Math.round(s.duration) : ''}`);
+  if (!d || (!d.plainLyrics && !d.instrumental)) {
+    const arr = (await getJSON(`${base}search?track_name=${encodeURIComponent(tt)}&artist_name=${encodeURIComponent(art)}`)) || [];
+    const good = arr.filter(x => x.plainLyrics || x.instrumental);
+    d = good.sort((a, b) => Math.abs((a.duration || 0) - s.duration) - Math.abs((b.duration || 0) - s.duration))[0] || null;
+    if (d && s.duration && Math.abs((d.duration || s.duration) - s.duration) > 15 && !norm(d.trackName).includes(norm(tt))) d = null;
+  }
+  s.lyrics = d ? { plain: d.plainLyrics || '', synced: d.syncedLyrics || '', inst: !!d.instrumental, at: Date.now() } : { none: true, at: Date.now() };
+  await DB.put('songs', s); return s.lyrics;
+}
+const needsLyrics = s => !s.lyrics || (s.lyrics.none && Date.now() - s.lyrics.at > 7 * 864e5);
+async function fetchAllLyrics() {
+  if (!navigator.onLine) { toast('Necesitas internet para descargar letras'); return; }
+  const todo = songs.filter(needsLyrics); let ok = 0;
+  if (!todo.length) { toast('Ya tienes todas las letras que encontré'); return; }
+  for (let i = 0; i < todo.length; i++) { toast(`Descargando letras: ${i + 1} de ${todo.length}…`, 0);
+    try { const l = await fetchLyrics(todo[i]); if (!l.none) ok++; } catch { if (!navigator.onLine) break; } await sleep(250); }
+  toast(`Listo: ${ok} letra${ok === 1 ? '' : 's'} guardada${ok === 1 ? '' : 's'}${todo.length - ok ? ` · ${todo.length - ok} sin letra disponible` : ''}`, 4000);
+}
+let lyrLines = [], lyrIdx = -1, lyrFor = null;
+async function showLyrics() {
+  const s = cur(), box = $('#lyr'); if (!s) return; lyrFor = s.id; lyrLines = []; lyrIdx = -1;
+  if (needsLyrics(s)) {
+    if (!navigator.onLine) { box.innerHTML = '<p class="lyrMsg">Sin internet. La letra se descarga cuando tengas conexión y luego queda guardada.</p>'; return; }
+    box.innerHTML = '<p class="lyrMsg">Buscando letra…</p>';
+    try { await fetchLyrics(s); } catch { box.innerHTML = '<p class="lyrMsg">No pude conectarme. Intenta de nuevo.</p>'; return; }
+    if (lyrFor !== s.id) return;
+  }
+  const l = s.lyrics;
+  if (l.inst) { box.innerHTML = '<p class="lyrMsg">Canción instrumental: no tiene letra.</p>'; return; }
+  if (l.none) { box.innerHTML = '<p class="lyrMsg">No encontré la letra de esta canción.</p>'; return; }
+  if (l.synced) {
+    lyrLines = l.synced.split('\n').map(x => x.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/)).filter(Boolean).map(m => ({ t: +m[1] * 60 + +m[2], text: m[3] }));
+    box.innerHTML = lyrLines.map((x, i) => `<p class="ln" data-i="${i}">${esc(x.text) || '♪'}</p>`).join('') + '<p class="lyrSrc">Letra: LRCLIB</p>';
+    syncLyrics(true);
+  } else box.innerHTML = `<div class="plain">${esc(l.plain).replace(/\n/g, '<br>')}</div><p class="lyrSrc">Letra: LRCLIB</p>`;
+}
+function syncLyrics(force) {
+  if (!lyrLines.length || !$('#player').classList.contains('showLyr')) return;
+  const t = audio.currentTime + .3; let i = -1; for (let k = 0; k < lyrLines.length && lyrLines[k].t <= t; k++) i = k;
+  if (i === lyrIdx && !force) return; lyrIdx = i;
+  const box = $('#lyr'); box.querySelector('.ln.on')?.classList.remove('on');
+  const el = box.querySelector(`.ln[data-i="${Math.max(i, 0)}"]`); if (!el) return; if (i >= 0) el.classList.add('on');
+  box.scrollTo({ top: el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2, behavior: force ? 'auto' : 'smooth' });
+}
+
 /* ---------- importar canciones ---------- */
 async function importFiles(files) {
   files = [...files]; if (!files.length) return;
@@ -634,6 +750,7 @@ audio.addEventListener('timeupdate', () => {
   const d = audio.duration || cur()?.duration || 0, t = audio.currentTime;
   $('#miniProg').style.width = d ? (t / d * 100) + '%' : 0;
   if (!$('#player').hidden && !seeking) { $('#seek').value = d ? t / d * 1000 : 0; $('#tCur').textContent = fmt(t); $('#tDur').textContent = fmt(d); }
+  syncLyrics();
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveState(); }
   if ('mediaSession' in navigator && d && navigator.mediaSession.setPositionState) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(t, d), playbackRate: 1 }); } catch {}
 });
@@ -650,6 +767,7 @@ function updateNow() {
   $('#pTitle').textContent = s.title; $('#pArtist').textContent = s.artist || 'Artista desconocido';
   $('#player').style.setProperty('--pcol', warmAqua(s.title + s.artist)[0]);
   $('#tDur').textContent = fmt(s.duration);
+  if ($('#player').classList.contains('showLyr') && lyrFor !== s.id) showLyrics();
   $('#queueInfo').textContent = `${P.qi + 1} de ${P.order.length}${P.label ? ' · ' + P.label : ''}`;
   $('#pShuffle').classList.toggle('on', P.shuffle);
   $('#pRepeat').classList.toggle('on', P.repeat !== 'off'); $('#pRepeat').classList.toggle('one', P.repeat === 'one');
@@ -682,6 +800,8 @@ $('#miniNext').onclick = $('#pNext').onclick = () => next(false);
 $('#miniPrev').onclick = $('#pPrev').onclick = prev;
 $('#miniOpen').onclick = () => { $('#player').hidden = false; updateNow(); };
 $('#playerClose').onclick = () => { $('#player').hidden = true; };
+$('#pLyrics').onclick = () => { const p = $('#player'), on = p.classList.toggle('showLyr'); $('#pLyrics').classList.toggle('on', on); if (on) { lyrFor = null; showLyrics(); } };
+$('#lyr').onclick = e => { const ln = e.target.closest('.ln'); if (ln && lyrLines[+ln.dataset.i]) { audio.currentTime = lyrLines[+ln.dataset.i].t; syncLyrics(true); } };
 $('#pShuffle').onclick = () => { const id = P.order[P.qi]; P.shuffle = !P.shuffle; setOrder(id); updateNow(); saveState(); toast(P.shuffle ? 'Aleatorio activado' : 'Aleatorio desactivado', 1200); };
 $('#pRepeat').onclick = () => { P.repeat = { off: 'all', all: 'one', one: 'off' }[P.repeat]; updateNow(); saveState();
   toast({ off: 'Sin repetir', all: 'Repetir todo', one: 'Repetir esta canción' }[P.repeat], 1200); };
@@ -697,9 +817,13 @@ async function songMenu(s) {
     { label: 'Ir al artista ' + mainArtist(s), value: 'goar' },
     { label: s.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
     ...(s.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
+    { label: 'Ver letra', value: 'lyr' },
+    { label: 'Buscar portada en internet', value: 'net' },
     { label: 'Calidad: ' + (grade(s) ? grade(s).label + (s.q.kbps ? ' (' + s.q.kbps + ' kbps)' : '') : 'ver detalles'), value: 'qual' },
     { label: 'Género: ' + (s.genre || 'sin género') + ' → cambiar', value: 'genre' },
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
+  if (a === 'lyr') { if (cur() !== s) playQueue([s.id], 0, ''); $('#player').hidden = false; updateNow(); if (!$('#player').classList.contains('showLyr')) $('#pLyrics').click(); return; }
+  if (a === 'net') return fetchCovers(s.album ? sameAlbum(s) : [s], true);
   if (a === 'qual') { if (!s.q) { const buf = await DB.get('files', s.id); if (buf) { s.q = await audioInfo(new Blob([buf]), s.duration, s.cover ? s.cover.size : 0); await DB.put('songs', s); } } return qualityDialog(s); }
   if (a === 'genre') return setGenre([s], await pickGenre('Género de «' + s.title + '»', s.genre));
   if (a === 'goal') { view = { tab: 'album', key: albumKey(s), back: 'albums' }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
@@ -796,7 +920,7 @@ function render() {
     $('#viewTitle').textContent = 'Álbumes';
     top.innerHTML = '<button class="icon" data-act="newAl" aria-label="Crear álbum"><svg><use href="#i-plus"/></svg></button>';
     const al = getAlbums(), loose = songs.filter(x => !x.album).length;
-    main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newAl"><svg><use href="#i-plus"/></svg>Crear álbum</button></div>
+    main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newAl"><svg><use href="#i-plus"/></svg>Crear álbum</button><button class="pill" data-act="netCovers">Buscar portadas en internet</button></div>
       ${loose && songs.length ? `<p class="count">${loose === 1 ? '1 canción' : loose + ' canciones'} sin álbum. Toca sus ··· → «Crear álbum con esta canción», o usa Crear álbum.</p>` : ''}
       ${al.length ? `<div class="alGrid">${al.map(albumCard).join('')}</div>` : `<div class="empty"><h2>Aún no hay álbumes</h2><p>Se crean solos cuando tus canciones traen el nombre del álbum. También puedes armarlos tú con Crear álbum.</p></div>`}`;
   } else if (view.tab === 'album') {
@@ -889,6 +1013,9 @@ function helpHTML() {
   <p>La app estima la calidad de cada canción con los datos del archivo (formato, kbps, frecuencia y canales) y detecta si viene recortada. Las que conviene volver a conseguir aparecen marcadas en la lista. Para ver el detalle de una: <b>···</b> → <b>Calidad</b>.</p>
   <p class="count" style="padding:0">Guía rápida para MP3: 320 kbps excelente · 192–256 muy buena · 160 buena · 128 aceptable · menos de 128 baja. Un AAC (M4A) suena igual con menos kbps. Si alguien convirtió una canción mala a 320 kbps, el archivo no lo delata.</p>
   <button class="pill acc" data-act="qReport">Revisar calidad de mi biblioteca</button>
+  <h2>Portadas y letras de internet</h2>
+  <p>Con internet, la app busca las portadas en iTunes y las letras en LRCLIB, y las guarda en tu teléfono para usarlas sin datos. Si una canción no trae álbum o género, también se lo completa. En el reproductor toca <b>Letra</b>: si la letra viene sincronizada, avanza sola con la canción y puedes tocar una línea para saltar ahí.</p>
+  <div class="bar" style="padding:0"><button class="pill acc" data-act="netCovers">Buscar portadas</button><button class="pill" data-act="netLyrics">Descargar todas las letras</button></div>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -921,6 +1048,8 @@ document.addEventListener('click', async e => {
     else if (act === 'alMenu') { const al = getAlbums().find(a => a.key === view.key); if (al) albumMenu(al); }
     else if (act === 'findDups') findDuplicates();
     else if (act === 'qReport') qualityReport();
+    else if (act === 'netCovers') askCovers(songs);
+    else if (act === 'netLyrics') fetchAllLyrics();
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
       const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
