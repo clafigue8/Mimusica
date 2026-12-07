@@ -121,3 +121,6 @@ dialog textarea{min-height:150px;resize:vertical}
 .meter{height:8px;border-radius:4px;background:var(--bg3);overflow:hidden;margin:8px 0 4px}
 .meter i{display:block;height:100%;background:var(--acc2)}
 .card{padding:16px;border-radius:16px;background:var(--bg2);margin-top:12px}
+.art.grid{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;place-items:stretch;background:var(--bg3)}
+.art.grid>span{background:center/cover no-repeat;display:block;width:100%;height:100%}
+.art.grid>span svg{display:none}

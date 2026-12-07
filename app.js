@@ -53,6 +53,7 @@ async function readTags(file) {
   const out = {};
   try {
     const h = new Uint8Array(await file.slice(0, 10).arrayBuffer());
+    if (h[4] === 0x66 && h[5] === 0x74 && h[6] === 0x79 && h[7] === 0x70) return await readMP4(file);
     if (h[0] !== 73 || h[1] !== 68 || h[2] !== 51) return out;
     const ver = h[3], size = ss32(h, 6);
     const b = new Uint8Array(await file.slice(10, 10 + size).arrayBuffer());
@@ -70,6 +71,35 @@ async function readTags(file) {
       else if ((id === 'APIC' || id === 'PIC') && !out.cover) out.cover = decodePic(d, v22);
     }
   } catch (e) { /* etiquetas dañadas: se usa el nombre del archivo */ }
+  return out;
+}
+// Etiquetas de archivos M4A / AAC (iTunes): nombre, artista, álbum y portada
+async function readMP4(file) {
+  const out = {}, rd = async (o, n) => new Uint8Array(await file.slice(o, o + n).arrayBuffer());
+  let off = 0, moov = null;
+  while (off + 8 <= file.size) {
+    const h = await rd(off, 16); let sz = be32(h, 0), hs = 8;
+    const t = String.fromCharCode(h[4], h[5], h[6], h[7]);
+    if (sz === 1) { sz = be32(h, 8) * 4294967296 + be32(h, 12); hs = 16; } else if (sz === 0) sz = file.size - off;
+    if (sz < 8) break;
+    if (t === 'moov') { if (sz < 80e6) moov = await rd(off + hs, sz - hs); break; }
+    off += sz;
+  }
+  if (!moov) return out;
+  const kids = (b, st, en, f) => { let p = st; while (p + 8 <= en) { const sz = be32(b, p); if (sz < 8 || p + sz > en) break;
+    f(String.fromCharCode(b[p+4], b[p+5], b[p+6], b[p+7]), p + 8, p + sz); p += sz; } };
+  const find = (b, st, en, name) => { let r = null; kids(b, st, en, (t, a, z) => { if (!r && t === name) r = [a, z]; }); return r; };
+  let r = find(moov, 0, moov.length, 'udta'); if (!r) return out;
+  r = find(moov, r[0], r[1], 'meta'); if (!r) return out;
+  r = find(moov, r[0] + 4, r[1], 'ilst'); if (!r) return out;
+  const map = { '\u00a9nam': 'title', '\u00a9ART': 'artist', 'aART': 'artist2', '\u00a9alb': 'album' };
+  kids(moov, r[0], r[1], (t, a, z) => {
+    const d = find(moov, a, z, 'data'); if (!d) return;
+    const type = be32(moov, d[0]) & 0xffffff, payload = moov.subarray(d[0] + 8, d[1]);
+    if (map[t] && !out[map[t]]) out[map[t]] = new TextDecoder('utf-8').decode(payload).trim();
+    else if (t === 'covr' && !out.cover) out.cover = new Blob([payload.slice()], { type: type === 14 ? 'image/png' : 'image/jpeg' });
+  });
+  if (!out.artist && out.artist2) out.artist = out.artist2; delete out.artist2;
   return out;
 }
 function fromFilename(name) {
@@ -100,6 +130,36 @@ function artFor(s, cls = '') {
   const h = hash(s ? s.title + s.artist : 'x') % 360;
   return `<span class="art ${cls}" style="background:linear-gradient(135deg,hsl(${h} 55% 42%),hsl(${(h + 50) % 360} 60% 24%))"><svg><use href="#i-note"/></svg></span>`;
 }
+function setCoverURL(key, blob) { const u = coverURL.get(key); if (u) URL.revokeObjectURL(u); coverURL.delete(key); if (blob) coverURL.set(key, URL.createObjectURL(blob)); }
+function plArt(pl, cls = '') {
+  if (pl.cover) {
+    if (!coverURL.has('pl' + pl.id)) coverURL.set('pl' + pl.id, URL.createObjectURL(pl.cover));
+    return `<span class="art ${cls}" style="background-image:url('${coverURL.get('pl' + pl.id)}')"></span>`;
+  }
+  const seen = new Set(), withCover = [];
+  for (const it of pl.items) { const s = it.songId && byId.get(it.songId);
+    if (s && s.cover && !seen.has(s.album || s.id)) { seen.add(s.album || s.id); withCover.push(s); if (withCover.length === 4) break; } }
+  if (withCover.length === 4) return `<span class="art grid ${cls}">${withCover.map(s => artFor(s).replace('class="art ', 'class="')).join('')}</span>`;
+  const first = withCover[0] || byId.get(pl.items.find(x => x.songId && byId.has(x.songId))?.songId);
+  return artFor(first || { title: pl.name, artist: '' }, cls);
+}
+// Elige una foto, la recorta cuadrada y la reduce para no ocupar espacio
+const imgPick = () => { const i = $('#imgPick'); i.value = ''; i.click(); };
+const waitImage = () => new Promise(res => { const i = $('#imgPick');
+  i.oncancel = () => res(null);
+  i.onchange = async () => { const f = i.files[0]; if (!f) return res(null);
+    try { const img = await new Promise((ok, ko) => { const im = new Image(); im.onload = () => ok(im); im.onerror = ko; im.src = URL.createObjectURL(f); });
+      const side = Math.min(img.naturalWidth, img.naturalHeight), N = Math.min(600, side), c = document.createElement('canvas'); c.width = c.height = N;
+      c.getContext('2d').drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, N, N);
+      URL.revokeObjectURL(img.src); c.toBlob(b => res(b), 'image/jpeg', 0.86);
+    } catch { toast('No pude abrir esa imagen'); res(null); } }; });
+const sameAlbum = s => s.album ? songs.filter(x => norm(x.album) === norm(s.album) && (!s.artist || !x.artist || norm(x.artist) === norm(s.artist))) : [s];
+async function setSongCover(s, blob) {
+  const group = sameAlbum(s); let targets = [s];
+  if (blob && group.length > 1 && await confirmBox('¿Para todo el álbum?', `Usar esta portada en las ${group.length} canciones de «${s.album}».`, 'Sí, a todas')) targets = group;
+  for (const x of targets) { x.cover = blob; setCoverURL(x.id, null); await DB.put('songs', x); }
+  render(); if (targets.includes(cur())) updateNow(); toast(blob ? 'Portada lista' : 'Portada quitada');
+}
 const sortSongs = () => songs.sort((a, b) => a.title.localeCompare(b.title, 'es', { sensitivity: 'base' }));
 
 /* ---------- diálogos ---------- */
@@ -114,8 +174,9 @@ function openDialog(html, mount) {
 }
 async function choose(title, opts) {
   const v = await openDialog(`<h3>${esc(title)}</h3><div class="choices">${opts.map((o, i) =>
-    `<button value="${i}" class="${o.danger ? 'danger' : ''}">${esc(o.label)}</button>`).join('')}</div>
-    <div class="dlgBtns"><button class="pill" type="button" data-close>Cancelar</button></div>`);
+    `<button value="${i}" class="${o.danger ? 'danger' : ''}" ${o.photo ? `type="button" data-photo="${i}"` : ''}>${esc(o.label)}</button>`).join('')}</div>
+    <div class="dlgBtns"><button class="pill" type="button" data-close>Cancelar</button></div>`,
+    (f, d) => { for (const b of f.querySelectorAll('[data-photo]')) b.onclick = () => { imgPick(); d.close(b.dataset.photo); }; });
   return v === '' ? null : opts[+v].value;
 }
 async function askText(title, msg, def = '', ok = 'Guardar') {
@@ -171,6 +232,7 @@ async function importFiles(files) {
     } catch (e) { console.error(e); toast(`No se pudo guardar "${f.name}". ¿Te quedaste sin espacio?`, 4000); await new Promise(r => setTimeout(r, 1500)); }
   }
   sortSongs();
+  for (const x of songs) if (!x.cover && x.album) { const y = sameAlbum(x).find(z => z.cover); if (y) { x.cover = y.cover; await DB.put('songs', x); } }
   const linked = await autoLink();
   toast((added === 1 ? '1 canción agregada' : `${added} canciones agregadas`) + (skipped ? `, ${skipped} repetida${skipped === 1 ? '' : 's'}` : '') + (linked ? `. ${linked} acomodada${linked === 1 ? '' : 's'} en tus playlists` : ''), 3500);
   render();
@@ -363,7 +425,11 @@ seek.onchange = () => { const d = audio.duration || 0; if (d) audio.currentTime 
 async function songMenu(s) {
   const a = await choose(s.title, [
     { label: 'Agregar a una playlist', value: 'add' }, { label: 'Reproducir después', value: 'next' },
+    { label: s.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
+    ...(s.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
+  if (a === 'cover') { const b = await waitImage(); if (b) await setSongCover(s, b); return; }
+  if (a === 'nocover') { await setSongCover(s, null); return; }
   if (a === 'add') {
     const opts = playlists.map(p => ({ label: p.name, value: p.id })); opts.push({ label: '+ Nueva playlist', value: '_new' });
     let id = await choose('Agregar a…', opts); if (!id) return;
@@ -376,6 +442,7 @@ async function songMenu(s) {
   } else if (a === 'edit') {
     const t = await askText('Nombre de la canción', '', s.title); if (!t) return;
     const ar = await askText('Artista', '', s.artist); s.title = t; if (ar != null) s.artist = ar;
+    const al = await askText('Álbum', 'Las canciones con el mismo álbum pueden compartir portada.', s.album || ''); if (al != null) s.album = al;
     await DB.put('songs', s); sortSongs(); await autoLink(); render(); if (cur() === s) updateNow();
   } else if (a === 'del') {
     if (!await confirmBox('¿Eliminar canción?', `"${s.title}" se borrará de este teléfono. En tus playlists quedará marcada como faltante.`)) return;
@@ -398,7 +465,11 @@ async function playlistMenu(pl) {
     { label: 'Pegar o importar más canciones', value: 'imp' },
     ...(miss.length ? [{ label: `Copiar lista de faltantes (${miss.length})`, value: 'miss' }] : []),
     { label: 'Copiar lista completa', value: 'all' },
+    { label: pl.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
+    ...(pl.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
     { label: 'Cambiar nombre', value: 'ren' }, { label: 'Eliminar playlist', value: 'del', danger: true }]);
+  if (a === 'cover' || a === 'nocover') { const b = a === 'cover' ? await waitImage() : null; if (a === 'cover' && !b) return;
+    pl.cover = b; setCoverURL('pl' + pl.id, null); await DB.put('playlists', pl); render(); toast(b ? 'Portada lista' : 'Portada quitada'); return; }
   const lines = arr => arr.map((x, i) => `${i + 1}. ${[x.artist, x.title].filter(Boolean).join(' - ')}`).join('\n');
   if (a === 'edit') { editMode = !editMode; render(); }
   else if (a === 'imp') importListDialog(pl);
@@ -444,8 +515,7 @@ function render() {
     top.innerHTML = '<button class="icon" data-act="newPl" aria-label="Nueva playlist"><svg><use href="#i-plus"/></svg></button>';
     main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newPl"><svg><use href="#i-plus"/></svg>Nueva playlist</button><button class="pill" data-act="importList">Importar lista de Spotify</button></div>` +
       (playlists.length ? `<ul class="list">${playlists.map(p => { const have = p.items.filter(x => x.songId).length, miss = p.items.length - have;
-        const first = byId.get(p.items.find(x => x.songId)?.songId);
-        return `<li class="row" data-pl="${p.id}">${artFor(first || { title: p.name, artist: '' }, 'lg')}<span class="txt"><b>${esc(p.name)}</b>
+        return `<li class="row" data-pl="${p.id}">${plArt(p, 'lg')}<span class="txt"><b>${esc(p.name)}</b>
           <small>${p.items.length} canciones${miss ? ` · faltan ${miss}` : ''}</small></span><svg style="color:var(--mute);transform:rotate(180deg)"><use href="#i-back"/></svg></li>`; }).join('')}</ul>`
       : `<div class="empty"><h2>Aún no tienes playlists</h2><p>Crea una desde cero, o pega la lista de canciones de tu playlist de Spotify para saber cuáles te faltan.</p></div>`);
   } else if (view.tab === 'playlist') {
@@ -454,7 +524,7 @@ function render() {
     top.innerHTML = '<button class="icon" data-act="plMenu" aria-label="Opciones"><svg><use href="#i-more"/></svg></button>';
     const have = pl.items.filter(x => x.songId && byId.has(x.songId));
     const dur = have.reduce((t, x) => t + (byId.get(x.songId).duration || 0), 0);
-    main.innerHTML = `<div class="plHead">${artFor(byId.get(have[0]?.songId) || { title: pl.name, artist: '' })}<div>
+    main.innerHTML = `<div class="plHead">${plArt(pl)}<div>
       <p>${pl.items.length} canciones · ${Math.round(dur / 60)} min</p>${pl.items.length - have.length ? `<p>Te faltan ${pl.items.length - have.length}</p>` : ''}</div></div>
       <div class="bar">${editMode ? '<button class="pill acc" data-act="doneEdit">Listo</button>' : `<button class="pill acc" data-act="plPlay"><svg><use href="#i-play"/></svg>Reproducir</button>
       <button class="pill" data-act="plShuffle"><svg><use href="#i-shuffle"/></svg>Aleatorio</button>`}<button class="pill" data-act="plAdd"><svg><use href="#i-plus"/></svg>Agregar</button></div>
@@ -479,6 +549,8 @@ function helpHTML() {
   <ol><li>Guarda tus canciones (MP3 o M4A) en la app <b>Archivos</b>, por ejemplo en una carpeta "Música" de iCloud Drive o "En mi iPhone".</li>
   <li>Aquí toca <b>Agregar canciones</b> y selecciónalas (puedes elegir varias a la vez).</li>
   <li>Se copian dentro de la app: ya puedes borrarlas de Archivos si quieres liberar espacio.</li></ol>
+  <h2>Portadas</h2>
+  <p>Si tu canción ya trae portada, aparece sola. Si no, toca los <b>···</b> de la canción y elige <b>Poner portada</b> para escoger una foto o captura de tu galería. Si la canción tiene álbum, puedes ponerla a todo el álbum de una vez. Las playlists también: <b>···</b> arriba a la derecha → <b>Poner portada</b>.</p>
   <h2>Tus playlists de Spotify</h2>
   <p>En Playlists toca <b>Importar lista de Spotify</b> y pega la lista de canciones (o el archivo .csv de exportify.net). Las canciones que ya tengas se acomodan solas; las que falten quedan marcadas para que las consigas. Cuando las agregues, entran solas en su lugar.</p>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
