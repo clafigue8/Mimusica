@@ -909,7 +909,8 @@ function render() {
   top.innerHTML = '';
   if (view.tab === 'songs') {
     $('#viewTitle').textContent = 'Canciones';
-    if (!songs.length) { main.innerHTML = `<div class="empty"><h2>Tu biblioteca está vacía</h2><p>Elige tus archivos de música desde la app Archivos del iPhone. Se guardan aquí y suenan sin internet.</p>${addBtn}</div>`; return; }
+    if (!songs.length) { top.innerHTML = '<button class="icon" data-act="help" aria-label="Ayuda"><svg><use href="#i-help"/></svg></button>';
+      main.innerHTML = `<div class="empty"><h2>Tu biblioteca está vacía</h2><p>Elige tus archivos de música desde la app Archivos del iPhone. Se guardan aquí y suenan sin internet.</p>${addBtn}</div>`; return; }
     top.innerHTML = '<button class="icon" data-act="help" aria-label="Ayuda"><svg><use href="#i-help"/></svg></button><button class="icon" data-act="addSongs" aria-label="Agregar canciones"><svg><use href="#i-plus"/></svg></button>';
     main.innerHTML = `<label class="search"><svg><use href="#i-search"/></svg><input type="text" id="q" placeholder="Buscar canción, artista o álbum" value="${esc(query)}"></label>
       <div class="bar"><button class="pill acc" data-act="playAll"><svg><use href="#i-play"/></svg>Reproducir</button><button class="pill" data-act="shuffleAll"><svg><use href="#i-shuffle"/></svg>Aleatorio</button></div>
