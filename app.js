@@ -271,7 +271,8 @@ const sortSongs = () => songs.sort((a, b) => a.title.localeCompare(b.title, 'es'
 /* ---------- diálogos ---------- */
 function openDialog(html, mount) {
   return new Promise(res => {
-    const d = $('#dlg'), f = $('#dlgForm'); f.innerHTML = html; d.returnValue = '';
+    const d = $('#dlg'), old = $('#dlgForm'), f = old.cloneNode(false); old.replaceWith(f);   // formulario limpio, sin escuchadores viejos
+    f.innerHTML = html; d.returnValue = '';
     const done = () => { d.removeEventListener('close', done); res(d.returnValue); };
     d.addEventListener('close', done);
     for (const b of f.querySelectorAll('[data-close]')) b.onclick = () => d.close('');
@@ -369,6 +370,105 @@ async function findDuplicates() {
   render(); toast(`Listo: borré ${extra} copia${extra === 1 ? '' : 's'}`);
 }
 
+/* ---------- calidad del audio ---------- */
+// Lee del archivo: formato, kbps (promedio), frecuencia y canales
+async function audioInfo(blob, duration, coverSize = 0) {
+  const q = { fmt: '', kbps: 0, sr: 0, ch: 0, lossless: false, vbr: false };
+  try {
+    const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer()), tag = String.fromCharCode(...head.subarray(0, 4));
+    const st = await audioStart(blob); let audioBytes = blob.size - st;
+    if (tag === 'fLaC') { q.fmt = 'FLAC'; q.lossless = true; }
+    else if (tag === 'RIFF') { q.fmt = 'WAV'; q.lossless = true; }
+    else if (tag === 'OggS') { q.fmt = 'OGG'; }
+    else if (head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) {
+      q.fmt = 'AAC'; audioBytes = blob.size - coverSize;
+      Object.assign(q, await mp4Info(blob));
+    } else {
+      q.fmt = 'MP3';
+      const b = new Uint8Array(await blob.slice(st, st + 16384).arrayBuffer());
+      for (let i = 0; i + 40 < b.length; i++) if (b[i] === 0xFF && (b[i+1] & 0xE6) === 0xE2 && (b[i+2] >> 4) !== 15 && ((b[i+2] >> 2) & 3) !== 3) {
+        const ver = (b[i+1] >> 3) & 3, sri = (b[i+2] >> 2) & 3, mono = (b[i+3] >> 6) === 3;
+        q.sr = [44100, 48000, 32000][sri] / (ver === 3 ? 1 : ver === 2 ? 2 : 4); q.ch = mono ? 1 : 2;
+        const side = ver === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17), x = String.fromCharCode(...b.subarray(i + 4 + side, i + 8 + side));
+        q.vbr = x === 'Xing' || String.fromCharCode(...b.subarray(i + 36, i + 40)) === 'VBRI'; break; }
+    }
+    if (duration > 0 && !q.lossless) q.kbps = Math.round(audioBytes * 8 / duration / 1000);
+    if (q.lossless && duration > 0) q.kbps = Math.round(blob.size * 8 / duration / 1000);
+  } catch {}
+  return q;
+}
+async function mp4Info(blob) {
+  const out = {}, rd = async (o, n) => new Uint8Array(await blob.slice(o, o + n).arrayBuffer());
+  let off = 0, moov = null;
+  while (off + 16 <= blob.size) { const h = await rd(off, 16); let sz = be32(h, 0), hs = 8;
+    if (sz === 1) { sz = be32(h, 8) * 4294967296 + be32(h, 12); hs = 16; } else if (sz === 0) sz = blob.size - off;
+    if (sz < 8) break; if (String.fromCharCode(h[4], h[5], h[6], h[7]) === 'moov') { if (sz < 80e6) moov = await rd(off + hs, sz - hs); break; } off += sz; }
+  if (!moov) return out;
+  const walk = (st, en) => { let p = st; while (p + 8 <= en) { const sz = be32(moov, p), t = String.fromCharCode(moov[p+4], moov[p+5], moov[p+6], moov[p+7]);
+      if (sz < 8 || p + sz > en) return null;
+      if (t === 'stsd') return p + 16;                     // primera entrada de audio
+      if (['trak', 'mdia', 'minf', 'stbl'].includes(t)) { const r = walk(p + 8, p + sz); if (r) return r; }
+      p += sz; } return null; };
+  const e = walk(0, moov.length); if (!e) return out;
+  const codec = String.fromCharCode(moov[e+4], moov[e+5], moov[e+6], moov[e+7]);
+  if (codec === 'alac') { out.fmt = 'ALAC'; out.lossless = true; } else if (codec === 'fLaC') { out.fmt = 'FLAC'; out.lossless = true; }
+  out.ch = moov[e+24] << 8 | moov[e+25]; out.sr = (moov[e+32] << 8 | moov[e+33]) || 0;
+  return out;
+}
+function expectedDur(s) { for (const p of playlists) for (const it of p.items) if (it.songId === s.id && it.dur) return it.dur; return 0; }
+// Calificación: 0 Baja/Incompleta · 1 Aceptable · 2 Buena · 3 Muy buena · 4 Excelente
+function grade(s) {
+  const q = s.q; if (!q) return null;
+  const exp = expectedDur(s), notes = [];
+  if (exp && s.duration && s.duration < exp - 8) return { lv: 0, label: 'Incompleta', tip: `Dura ${fmt(s.duration)} y la canción completa dura ${fmt(exp)}. Está recortada: conviene conseguirla de nuevo.` };
+  if (!exp && s.duration >= 28 && s.duration <= 31) return { lv: 0, label: 'Vista previa', tip: 'Dura 30 segundos justos: probablemente es una vista previa, no la canción completa. Conviene conseguirla de nuevo.' };
+  let lv;
+  if (q.lossless) lv = 4;
+  else { const eff = q.kbps * (q.fmt === 'AAC' ? 1.4 : q.fmt === 'OGG' ? 1.3 : 1);
+    lv = eff >= 250 ? 4 : eff >= 190 ? 3 : eff >= 155 ? 2 : eff >= 120 ? 1 : 0; }
+  if (q.sr && q.sr < 44100) { lv = Math.min(lv, 1); notes.push(`frecuencia baja (${(q.sr / 1000).toFixed(q.sr % 1000 ? 2 : 0)} kHz): le faltan agudos`); }
+  if (q.ch === 1) { lv = Math.min(lv, 2); notes.push('está en mono'); }
+  const label = q.lossless ? 'Sin pérdida' : ['Baja', 'Aceptable', 'Buena', 'Muy buena', 'Excelente'][lv];
+  const tip = [
+    'Te recomiendo volver a conseguirla: se oye apagada o con un sonido metálico, sobre todo con audífonos.',
+    'Se oye bien en la bocina del celular. Si es de tus favoritas, vale la pena buscarla en 256 kbps o más.',
+    'Suena bien. No hace falta volver a guardarla.', 'Suena muy bien. No hace falta volver a guardarla.',
+    q.lossless ? 'Calidad de CD o mejor. Ojo: ocupa mucho espacio.' : 'La mejor calidad para MP3/AAC. No hace falta volver a guardarla.'][lv];
+  return { lv, label, tip: (notes.length ? 'Además, ' + notes.join(' y ') + '. ' : '') + tip };
+}
+function qualityDialog(s) {
+  const q = s.q || {}, g = grade(s);
+  const row = (k, v) => v ? `<label><span class="txt"><small>${k}</small><span>${esc(v)}</span></span></label>` : '';
+  return openDialog(`<h3>Calidad de «${esc(s.title)}»</h3>
+    <div class="qBig lv${g ? g.lv : 2}"><b>${g ? esc(g.label) : 'Sin datos'}</b><span>${q.kbps ? q.kbps + ' kbps' : ''}</span></div>
+    <p>${g ? esc(g.tip) : ''}</p>
+    <div class="choices">${row('Formato', (q.fmt || '?') + (q.vbr ? ' (VBR)' : ''))}${row('Frecuencia', q.sr ? (q.sr / 1000).toFixed(q.sr % 1000 ? 2 : 1) + ' kHz' : '')}
+    ${row('Canales', q.ch ? (q.ch === 1 ? 'Mono' : 'Estéreo') : '')}${row('Duración', fmt(s.duration))}${row('Tamaño', (s.size / 1048576).toFixed(1) + ' MB')}</div>
+    <div class="dlgBtns"><button class="pill acc" value="ok">Cerrar</button></div>`);
+}
+let qBusy = false;
+async function backfillQuality() {        // calcula la calidad de canciones guardadas antes de esta función
+  if (qBusy) return; qBusy = true; let n = 0;
+  for (const x of songs) if (!x.q) { const buf = await DB.get('files', x.id); if (!buf) continue;
+    x.q = await audioInfo(new Blob([buf]), x.duration, x.cover ? x.cover.size : 0); await DB.put('songs', x); n++; }
+  qBusy = false; if (n) render();
+}
+async function qualityReport() {
+  toast('Revisando calidad…', 0); await backfillQuality(); $('#toast').hidden = true;
+  const gs = songs.map(x => [x, grade(x)]).filter(([, g]) => g), bad = gs.filter(([, g]) => g.lv === 0), meh = gs.filter(([, g]) => g.lv === 1);
+  const cnt = l => gs.filter(([, g]) => g.label === l).length;
+  const sum = ['Sin pérdida', 'Excelente', 'Muy buena', 'Buena', 'Aceptable', 'Baja', 'Incompleta', 'Vista previa'].map(l => [l, cnt(l)]).filter(([, n]) => n);
+  const list = arr => arr.map(([x, g]) => `<label>${artFor(x, 'sm')}<span class="txt"><span>${esc(x.title)}</span><small>${esc(mainArtist(x))} · ${g.label}${x.q.kbps ? ' · ' + x.q.kbps + ' kbps' : ''}</small></span></label>`).join('');
+  const text = [...bad, ...meh].map(([x]) => `${mainArtist(x)} - ${x.title}`).join('\n');
+  await openDialog(`<h3>Calidad de tu biblioteca</h3>
+    <div class="qSum">${sum.map(([l, n]) => `<span><b>${n}</b>${l}</span>`).join('')}</div>
+    ${bad.length ? `<p><b>Conviene volver a conseguir (${bad.length}):</b></p><div class="choices">${list(bad)}</div>` : ''}
+    ${meh.length ? `<p><b>Mejorables, si son de tus favoritas (${meh.length}):</b></p><div class="choices">${list(meh)}</div>` : ''}
+    ${!bad.length && !meh.length ? '<p>¡Todo suena bien! No hace falta volver a guardar ninguna.</p>' : ''}
+    <div class="dlgBtns">${text ? '<button class="pill" type="button" id="cpyQ">Copiar lista</button>' : ''}<button class="pill acc" value="ok">Cerrar</button></div>`,
+    f => { const b = f.querySelector('#cpyQ'); if (b) b.onclick = () => { try { navigator.clipboard.writeText(text); toast('Lista copiada'); } catch {} }; });
+}
+
 /* ---------- importar canciones ---------- */
 async function importFiles(files) {
   files = [...files]; if (!files.length) return;
@@ -387,6 +487,7 @@ async function importFiles(files) {
       const buf = await f.arrayBuffer();
       const song = { id: uid(), fp: probe.fp, title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, genre: cleanGenre(tags.genre), cover: tags.cover || null, size: f.size, type,
         duration: probe.duration, added: Date.now() };
+      song.q = await audioInfo(f, song.duration, song.cover ? song.cover.size : 0);
       await DB.put('files', buf, song.id);
       await DB.put('songs', song);
       songs.push(song); byId.set(song.id, song); added++;
@@ -422,10 +523,11 @@ function parseTrackList(text) {
   if (sep) {
     const rows = parseDelim(text, sep), head = rows[0].map(h => h.toLowerCase().trim());
     const find = (...res) => { for (const re of res) { const i = head.findIndex(h => re.test(h)); if (i > -1) return i; } return -1; };
-    let ti = find(/track name/, /canci[oó]n/, /t[ií]tulo/, /^title$/, /^name$|nombre/), ai = find(/artist/), al = find(/album name/, /[aá]lbum/);
+    let ti = find(/track name/, /canci[oó]n/, /t[ií]tulo/, /^title$/, /^name$|nombre/), ai = find(/artist/), al = find(/album name/, /[aá]lbum/), di = find(/duraci/, /duration/);
     let body = rows.slice(1);
     if (ti < 0) { body = rows; const numFirst = /^\d+$/.test((rows[0][0] || '').trim()); ti = numFirst ? 1 : 0; ai = ti + 1; al = ti + 2; }
-    return body.map(r => ({ title: (r[ti] || '').trim(), artist: (r[ai] || '').split(/\s*[;,]\s*/)[0].trim(), album: (r[al] || '').trim() })).filter(x => x.title);
+    const toSec = v => { v = (v || '').trim(); if (/^\d+:\d{2}$/.test(v)) { const [m, s2] = v.split(':'); return +m * 60 + +s2; } return /^\d{5,}$/.test(v) ? Math.round(v / 1000) : 0; };
+    return body.map(r => ({ title: (r[ti] || '').trim(), artist: (r[ai] || '').split(/\s*[;,]\s*/)[0].trim(), album: (r[al] || '').trim(), dur: di > -1 ? toSec(r[di]) : 0 })).filter(x => x.title);
   }
   return text.split(/\r?\n/).map(l => l.replace(/^\s*\d{1,4}\s*[.)\-:]\s*/, '').trim()).filter(Boolean).map(l => {
     const p = l.split(/\s+[-–—]\s+/);
@@ -470,14 +572,14 @@ async function importListDialog(target) {
     });
   if (v !== 'ok') return;
   const name = target ? '' : ($('#dlgForm').n.value.trim() || 'Playlist importada');
-  const items = parseTrackList(text).map(x => ({ songId: null, title: x.title, artist: x.artist, album: x.album }));
+  const items = parseTrackList(text).map(x => ({ songId: null, title: x.title, artist: x.artist, album: x.album, dur: x.dur || 0 }));
   if (!items.length) { toast('No encontré canciones en ese texto'); return; }
   let pl = target;
   if (!pl) { pl = { id: uid(), name, items: [], created: Date.now() }; playlists.push(pl); }
   pl.items.push(...items);
   await DB.put('playlists', pl); await autoLink(pl);
   const have = pl.items.filter(x => x.songId).length;
-  toast(`${items.length} canciones en la lista · ya tienes ${have}`, 3500);
+  toast(`${items.length === 1 ? '1 canción' : items.length + ' canciones'} en la lista · ya tienes ${have}`, 3500);
   view = { tab: 'playlist', id: pl.id }; render();
 }
 
@@ -595,8 +697,10 @@ async function songMenu(s) {
     { label: 'Ir al artista ' + mainArtist(s), value: 'goar' },
     { label: s.cover ? 'Cambiar portada (desde Fotos)' : 'Poner portada (desde Fotos)', value: 'cover', photo: true },
     ...(s.cover ? [{ label: 'Quitar portada', value: 'nocover' }] : []),
+    { label: 'Calidad: ' + (grade(s) ? grade(s).label + (s.q.kbps ? ' (' + s.q.kbps + ' kbps)' : '') : 'ver detalles'), value: 'qual' },
     { label: 'Género: ' + (s.genre || 'sin género') + ' → cambiar', value: 'genre' },
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
+  if (a === 'qual') { if (!s.q) { const buf = await DB.get('files', s.id); if (buf) { s.q = await audioInfo(new Blob([buf]), s.duration, s.cover ? s.cover.size : 0); await DB.put('songs', s); } } return qualityDialog(s); }
   if (a === 'genre') return setGenre([s], await pickGenre('Género de «' + s.title + '»', s.genre));
   if (a === 'goal') { view = { tab: 'album', key: albumKey(s), back: 'albums' }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
   if (a === 'goar') { view = { tab: 'artist', key: norm(mainArtist(s)) || mainArtist(s) }; $('#player').hidden = true; render(); scrollTo(0, 0); return; }
@@ -661,7 +765,7 @@ async function newPlaylist() {
 /* ---------- vistas ---------- */
 const songRow = (s, i, extra = '') => `<li class="row${cur() === s ? ' now' : ''}" data-id="${s.id}" data-i="${i}">${extra}${artFor(s)}
   <span class="txt"><b>${esc(s.title)}</b><small>${esc(s.artist || 'Artista desconocido')}</small></span>
-  <span class="dur">${fmt(s.duration)}</span><button class="icon more" aria-label="Opciones"><svg><use href="#i-more"/></svg></button></li>`;
+  ${(g => g && g.lv <= 1 ? `<span class="qTag lv${g.lv}">${g.lv ? 'Mejorable' : esc(g.label)}</span>` : '')(grade(s))}<span class="dur">${fmt(s.duration)}</span><button class="icon more" aria-label="Opciones"><svg><use href="#i-more"/></svg></button></li>`;
 const addBtn = '<button class="pill acc" data-act="addSongs"><svg><use href="#i-plus"/></svg>Agregar canciones</button>';
 
 function renderSongs() {
@@ -781,6 +885,10 @@ function helpHTML() {
   <h2>Canciones repetidas</h2>
   <p>La app no deja subir una canción que ya tienes, aunque el archivo tenga otro nombre o diga «Remastered». Si quieres revisar tu biblioteca:</p>
   <button class="pill acc" data-act="findDups">Buscar y borrar repetidas</button>
+  <h2>Calidad del audio</h2>
+  <p>La app estima la calidad de cada canción con los datos del archivo (formato, kbps, frecuencia y canales) y detecta si viene recortada. Las que conviene volver a conseguir aparecen marcadas en la lista. Para ver el detalle de una: <b>···</b> → <b>Calidad</b>.</p>
+  <p class="count" style="padding:0">Guía rápida para MP3: 320 kbps excelente · 192–256 muy buena · 160 buena · 128 aceptable · menos de 128 baja. Un AAC (M4A) suena igual con menos kbps. Si alguien convirtió una canción mala a 320 kbps, el archivo no lo delata.</p>
+  <button class="pill acc" data-act="qReport">Revisar calidad de mi biblioteca</button>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -812,6 +920,7 @@ document.addEventListener('click', async e => {
     else if (act === 'newAl') createAlbum();
     else if (act === 'alMenu') { const al = getAlbums().find(a => a.key === view.key); if (al) albumMenu(al); }
     else if (act === 'findDups') findDuplicates();
+    else if (act === 'qReport') qualityReport();
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
       const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
@@ -861,6 +970,7 @@ document.addEventListener('click', async e => {
     for (const s of songs) byId.set(s.id, s); sortSongs();
   } catch (e) { $('#main').innerHTML = '<div class="empty"><h2>No se pudo abrir tu biblioteca</h2><p>Abre la app desde su ícono en la pantalla de inicio, no en modo privado.</p></div>'; return; }
   await inferGenres(); render(); restoreState();
+  setTimeout(backfillQuality, 1500);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 }
