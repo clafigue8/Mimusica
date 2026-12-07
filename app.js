@@ -129,9 +129,13 @@ function artFor(s, cls = '') {
     if (!coverURL.has(s.id)) coverURL.set(s.id, URL.createObjectURL(s.cover));
     return `<span class="art ${cls}" style="background-image:url('${coverURL.get(s.id)}')"></span>`;
   }
-  const h = hash(s ? s.title + s.artist : 'x') % 360;
-  return `<span class="art ${cls}" style="background:linear-gradient(135deg,hsl(${h} 55% 42%),hsl(${(h + 50) % 360} 60% 24%))"><svg><use href="#i-note"/></svg></span>`;
+  const [a, b] = warmAqua(s ? s.title + s.artist : 'x');
+  return `<span class="art ${cls}" style="background:linear-gradient(135deg,${a},${b})"><svg><use href="#i-note"/></svg></span>`;
 }
+// Degradados aqua → tonos cálidos (cada nombre siempre recibe el mismo)
+const GRADS = [['#0f8b8d', '#e8875a'], ['#127c95', '#f09a6b'], ['#14a39a', '#d97a55'], ['#0b6f7a', '#e6a15c'],
+  ['#1a9aa8', '#ef8a78'], ['#0e8577', '#dba25e'], ['#106f8c', '#f0956a'], ['#139e8f', '#e38b6a']];
+const warmAqua = key => GRADS[hash(key) % GRADS.length];
 function setCoverURL(key, blob) { const u = coverURL.get(key); if (u) URL.revokeObjectURL(u); coverURL.delete(key); if (blob) coverURL.set(key, URL.createObjectURL(blob)); }
 function plArt(pl, cls = '') {
   if (pl.cover) {
@@ -484,7 +488,7 @@ function updateNow() {
   $('#miniTitle').textContent = s.title; $('#miniArtist').textContent = s.artist || 'Artista desconocido';
   $('#pArt').outerHTML = artFor(s, 'xl').replace('<span class="art', '<span id="pArt" class="art');
   $('#pTitle').textContent = s.title; $('#pArtist').textContent = s.artist || 'Artista desconocido';
-  $('#player').style.setProperty('--pcol', `hsl(${hash(s.title + s.artist) % 360} 35% 26%)`);
+  $('#player').style.setProperty('--pcol', warmAqua(s.title + s.artist)[0]);
   $('#tDur').textContent = fmt(s.duration);
   $('#queueInfo').textContent = `${P.qi + 1} de ${P.order.length}${P.label ? ' · ' + P.label : ''}`;
   $('#pShuffle').classList.toggle('on', P.shuffle);
@@ -657,8 +661,8 @@ function render() {
     $('#viewTitle').textContent = 'Géneros';
     const gs = getGenres();
     main.innerHTML = gs.length ? `<p class="count">Se clasifican solos según el archivo o el artista. Toca los ··· de una canción, álbum o artista para cambiarlo.</p>
-      <div class="gGrid">${gs.map(g => { const h = g.key === '_none' ? 260 : hash(g.key) % 360, c = g.songs.find(x => x.cover);
-        return `<button class="gTile${g.key === '_none' ? ' none' : ''}" data-g="${esc(g.key)}" style="--h:${h}"><b>${esc(g.name)}</b><small>${g.songs.length} canci${g.songs.length === 1 ? 'ón' : 'ones'} · ${g.artists} artista${g.artists === 1 ? '' : 's'}</small>
+      <div class="gGrid">${gs.map(g => { const [g1, g2] = warmAqua(g.key), c = g.songs.find(x => x.cover);
+        return `<button class="gTile${g.key === '_none' ? ' none' : ''}" data-g="${esc(g.key)}" style="--g1:${g1};--g2:${g2}"><b>${esc(g.name)}</b><small>${g.songs.length} canci${g.songs.length === 1 ? 'ón' : 'ones'} · ${g.artists} artista${g.artists === 1 ? '' : 's'}</small>
         ${c ? artFor(c).replace('class="art ', 'class="art tilt ') : ''}</button>`; }).join('')}</div>`
       : `<div class="empty"><h2>Aún no hay géneros</h2><p>Aparecen solos cuando agregas canciones.</p>${addBtn}</div>`;
   } else if (view.tab === 'genre') {
