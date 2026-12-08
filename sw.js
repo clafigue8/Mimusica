@@ -1,7 +1,7 @@
 // Guarda la app en el teléfono para que abra al instante, con o sin internet.
 // Cambia VERSION cada vez que subas una actualización: el teléfono baja la versión nueva
 // en segundo plano y la app se recarga sola cuando no estás escuchando música.
-const VERSION = 'mimusica-v18';
+const VERSION = 'mimusica-v19';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png'];
 

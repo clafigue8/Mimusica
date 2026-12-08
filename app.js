@@ -22,12 +22,24 @@ const DB = (() => {
       if (!has('songs')) d.createObjectStore('songs', { keyPath: 'id' }); if (!has('files')) d.createObjectStore('files');
       if (!has('playlists')) d.createObjectStore('playlists', { keyPath: 'id' });
       if (!has('pending')) d.createObjectStore('pending', { keyPath: 'id' }); };   // datos de un respaldo ligero esperando su canción
-    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    r.onsuccess = () => { const d = r.result;
+      d.onclose = () => { if (p === mine) p = null; };            // iOS a veces corta la conexión tras un rato en segundo plano
+      d.onversionchange = () => { d.close(); if (p === mine) p = null; };
+      res(d); };
+    r.onerror = () => { p = null; rej(r.error); };
+    r.onblocked = () => setTimeout(() => { p = null; rej(new Error('blocked')); }, 4000);
   }));
-  const tx = async (store, mode, fn) => { const d = await open(); return new Promise((res, rej) => {
-    const t = d.transaction(store, mode); const req = fn(t.objectStore(store)); let out;
+  let mine;
+  const once = async (store, mode, fn) => { const d = await (mine = open()); return new Promise((res, rej) => {
+    let t; try { t = d.transaction(store, mode); } catch (e) { return rej(e); }   // conexión cerrada
+    const tm = setTimeout(() => { try { t.abort(); } catch {} rej(new Error('timeout')); }, 10000);   // nunca quedarse esperando
+    const req = fn(t.objectStore(store)); let out;
     if (req) req.onsuccess = () => out = req.result;
-    t.oncomplete = () => res(out); t.onerror = t.onabort = () => rej(t.error); }); };
+    t.oncomplete = () => { clearTimeout(tm); res(out); }; t.onerror = t.onabort = () => { clearTimeout(tm); rej(t.error || new Error('abort')); }; }); };
+  const tx = async (store, mode, fn) => {
+    try { return await once(store, mode, fn); }
+    catch (e) { const old = p; p = null; try { (await old)?.close(); } catch {}   // reconecta y vuelve a intentar
+      return once(store, mode, fn); } };
   return {
     all: s => tx(s, 'readonly', st => st.getAll()),
     get: (s, k) => tx(s, 'readonly', st => st.get(k)),
@@ -1174,7 +1186,9 @@ async function loadCurrent(play, at = 0) {
   const s = cur(); if (!s) return; P.needLoad = false;
   let url;
   if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
-  else { const buf = await DB.get('files', s.id);
+  else { let buf;
+    try { buf = await DB.get('files', s.id); }
+    catch { toast('No pude abrir la canción. Toca ▶ otra vez.'); P.needLoad = true; P.resumeAt = at; updateNow(); return; }
     if (!buf) { toast(`Falta el archivo de "${s.title}"`); if (play && P.queue.length > 1) setTimeout(() => next(true), 800); return; }
     if (cur() !== s) return; url = URL.createObjectURL(new Blob([buf], { type: s.type || 'audio/mpeg' })); }
   if (P.url) URL.revokeObjectURL(P.url);
@@ -1189,7 +1203,13 @@ function next(auto) {
   if (!P.queue.length) return;
   if (P.qi + 1 < P.order.length) { P.qi++; return loadCurrent(true); }
   if (P.repeat === 'all') { if (P.shuffle) setOrder(); P.qi = 0; return loadCurrent(true); }
-  const wasPlaying = !audio.paused; P.qi = 0; loadCurrent(!auto && wasPlaying);
+  // se acabó la lista: sigue con el resto de tu música en vez de quedarse parada
+  const inQ = new Set(P.queue), rest = songs.map(x => x.id).filter(id => !inQ.has(id));
+  if (rest.length) { const base = P.queue.length; P.queue.push(...rest);
+    P.order.push(...smartShuffle(rest.map((_, i) => base + i))); P.label = 'Más de tu música';
+    P.qi++; toast('Se acabó la lista: sigo con más de tu música'); return loadCurrent(true); }
+  // ya sonó toda tu música: vuelve a empezar (mezclada otra vez si está en aleatorio)
+  if (P.shuffle) setOrder(); P.qi = 0; return loadCurrent(!auto);
 }
 function prev() {
   if (audio.currentTime > 3 || P.qi <= 0) { audio.currentTime = 0; return; }
