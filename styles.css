@@ -237,3 +237,45 @@ h3.sec{margin:18px 18px 8px;font-size:20px}
 .spin{width:34px;height:34px;margin:18px auto;border-radius:50%;border:3px solid var(--bg3);border-top-color:var(--acc);animation:sp 1s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spin{animation-duration:3s}}
+
+/* ---- Tu año en Mi Música ---- */
+.wrapCard{position:relative;overflow:hidden;display:flex;flex-direction:column;gap:4px;width:calc(100% - 32px);margin:4px 16px 14px;padding:18px 18px 16px;border-radius:18px;text-align:left;background:linear-gradient(135deg,#0f6b68,#1d4a52 55%,#8a5a3c);color:#fff}
+.wrapCard small{font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.85}
+.wrapCard b{font-size:22px;font-weight:800}.wrapCard span{font-size:13.5px;opacity:.9}
+.wrapGlow{position:absolute;right:-40px;top:-60px;width:180px;height:180px;border-radius:50%;background:radial-gradient(#ffbf8f99,#ffbf8f00 70%)}
+.wrap{position:fixed;inset:0;z-index:40;display:flex;flex-direction:column;color:#fff;padding:calc(var(--safeT) + 10px) 0 calc(var(--safeB) + 16px);transition:background .5s;-webkit-user-select:none;user-select:none}
+.wrap.w1{background:radial-gradient(circle at 80% 15%,#ffbf8f 0,#ffbf8f00 45%),linear-gradient(160deg,#0e7c74,#123a3f 70%)}
+.wrap.w2{background:linear-gradient(170deg,#3fdcc4,#1c7f86 55%,#0b3a40)}
+.wrap.w3{background:linear-gradient(170deg,#2a2440,#123a3f 60%,#0a1c1f)}
+.wrap.w4{background:linear-gradient(170deg,#ff9f7a,#b7576a 55%,#3a2142)}
+.wrap.w5{background:radial-gradient(circle at 50% 30%,#45e3c866,#45e3c800 55%),linear-gradient(170deg,#173f45,#0a1c1f)}
+.wrap.w6{background:linear-gradient(170deg,#ffcf8f,#e07f5f 50%,#5b2d3a)}
+.wrap.w7{background:linear-gradient(170deg,#7fe3c0,#2d8c7c 50%,#123a3f)}
+.wrap.w8{background:radial-gradient(circle at 70% 20%,#f9d77e55,#f9d77e00 40%),linear-gradient(180deg,#1b2350,#0e1530)}
+.wrap.w9{background:linear-gradient(170deg,#11292d,#0a1c1f)}
+.wbar{display:flex;gap:4px;padding:0 12px}.wbar i{flex:1;height:3px;border-radius:2px;background:#ffffff40}.wbar i.on,.wbar i.now{background:#fff}
+.wclose{position:absolute;right:8px;top:calc(var(--safeT) + 18px);color:#fff;z-index:2}
+.wstage{flex:1;display:flex;align-items:center;justify-content:center;padding:20px 28px;overflow:hidden}
+.wslide{width:100%;max-width:420px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;animation:wIn .45s ease-out}
+@keyframes wIn{from{opacity:0;transform:translateY(18px) scale(.98)}}
+@media (prefers-reduced-motion:reduce){.wslide{animation:none}}
+.wslide h1{font-size:46px;line-height:1.02;margin:8px 0;font-weight:900;letter-spacing:-.02em}
+.wslide h2{font-size:32px;line-height:1.1;margin:6px 0 0;font-weight:900}
+.wslide p{margin:2px 0;font-size:18px;opacity:.95}.wslide small{font-size:14px;opacity:.85;letter-spacing:.04em}
+.wslide .sub{margin-top:14px;font-size:15.5px;opacity:.85;line-height:1.4}
+.wslide .hint{margin-top:40px;font-size:13px;opacity:.7}
+.wslide .big{font-size:84px;font-weight:900;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums;margin:6px 0}
+.wslide .wcov{width:min(64vw,260px);height:min(64vw,260px);border-radius:14px;margin:14px 0 8px;box-shadow:0 24px 50px -16px #000a}
+.wslide .wcov.round{border-radius:50%}
+.wlist{list-style:none;margin:16px 0 14px;padding:0;width:100%;display:flex;flex-direction:column;gap:10px;text-align:left}
+.wlist li{display:flex;align-items:center;gap:12px}.wlist .n{width:26px;font-size:24px;font-weight:900;text-align:right}
+.wlist .art{width:54px;height:54px}.wlist .art.round{border-radius:50%}
+.wlist .txt{flex:1;min-width:0;display:flex;flex-direction:column}.wlist b{font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.wlist small{font-size:13.5px;opacity:.85}
+.wbars{width:100%;display:flex;flex-direction:column;gap:10px;margin:18px 0 4px;text-align:left}
+.wbars div{display:flex;flex-direction:column;gap:4px;font-weight:700}.wbars i{display:block;height:12px;width:var(--w);border-radius:6px;background:#fff;animation:wBar .8s ease-out}
+@keyframes wBar{from{width:0}}
+.wfacts{list-style:none;padding:0;margin:16px 0 0;display:flex;flex-direction:column;gap:14px;text-align:left;font-size:18px;line-height:1.35}
+.wfacts li{background:#00000033;border-radius:14px;padding:14px 16px}
+#wShare{width:min(78vw,330px);height:auto;border-radius:16px;margin:10px 0 14px;box-shadow:0 20px 50px -14px #000c}
+.wbtns{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.wrap .pill{color:#fff}.wrap .pill.acc{color:#06221f}

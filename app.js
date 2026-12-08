@@ -16,12 +16,13 @@ function toast(msg, ms = 2400) { const t = $('#toast'); t.textContent = msg; t.h
 const DB = (() => {
   let p;
   const open = () => p || (p = new Promise((res, rej) => {
-    const r = indexedDB.open('mimusica', 2);
+    const r = indexedDB.open('mimusica', 3);
     r.onupgradeneeded = () => { const d = r.result;
       const has = n => d.objectStoreNames.contains(n);
       if (!has('songs')) d.createObjectStore('songs', { keyPath: 'id' }); if (!has('files')) d.createObjectStore('files');
       if (!has('playlists')) d.createObjectStore('playlists', { keyPath: 'id' });
-      if (!has('pending')) d.createObjectStore('pending', { keyPath: 'id' }); };   // datos de un respaldo ligero esperando su canción
+      if (!has('pending')) d.createObjectStore('pending', { keyPath: 'id' });   // datos de un respaldo ligero esperando su canción
+      if (!has('listens')) d.createObjectStore('listens', { keyPath: 'k' }); };  // historial de lo que escuchas (para tu resumen anual)   // datos de un respaldo ligero esperando su canción
     r.onsuccess = () => { const d = r.result;
       d.onclose = () => { if (p === mine) p = null; };            // iOS a veces corta la conexión tras un rato en segundo plano
       d.onversionchange = () => { d.close(); if (p === mine) p = null; };
@@ -725,7 +726,8 @@ async function buildBackup(withAudio) {
   const metaSongs = songs.map(({ cover, ...m }) => ({ ...m, coverRef: ref(cover) }));
   const metaPls = playlists.map(({ cover, ...p }) => ({ ...p, coverRef: ref(cover) }));
   const day = new Date(), stamp = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
-  const base = { v: 1, app: 'Mi Música', created: Date.now(), playlists: metaPls };
+  let listens = []; try { listens = await DB.all('listens'); } catch {}
+  const base = { v: 1, app: 'Mi Música', created: Date.now(), playlists: metaPls, listens, wrapStart: +localStorage.getItem(WRAP_START) || 0 };
   if (!withAudio) return [{ blob: packPart({ ...base, songs: metaSongs }, covers), name: `MiMusica-respaldo-ligero-${stamp}.mimusica` }];
   const groups = [[]]; let size = 0;      // reparte las canciones en partes de ~400 MB
   for (const m of metaSongs) { if (size + (m.size || 0) > PART_LIMIT && groups.at(-1).length) { groups.push([]); size = 0; } groups.at(-1).push(m); size += m.size || 0; }
@@ -808,6 +810,8 @@ async function restoreBackup(fileList) {
       if (pl) Object.assign(pl, rest, { items, cover: cover || pl.cover || null }); else { pl = { ...rest, items, cover }; playlists.push(pl); }
       setCoverURL('pl' + pl.id, null); await DB.put('playlists', pl); pls++;
     }
+    if (meta.listens?.length) { for (const l of meta.listens) await DB.put('listens', { ...l, s: idMap.get(l.s) || l.s });
+      if (meta.wrapStart && meta.wrapStart < (+localStorage.getItem(WRAP_START) || Infinity)) localStorage.setItem(WRAP_START, meta.wrapStart); }
   }
   sortSongs(); await autoLink(); await inferGenres(); render(); updateNow(); $('#toast').hidden = true;
   if (bad && bad === files.length) { toast('Ese archivo no es un respaldo de Mi Música', 4000); return; }
@@ -818,6 +822,171 @@ async function restoreBackup(fileList) {
     ${bad ? `<p>${bad} archivo${bad === 1 ? '' : 's'} no era${bad === 1 ? '' : 'n'} un respaldo de Mi Música.</p>` : ''}
     <div class="dlgBtns"><button class="pill acc" value="ok">Listo</button></div>`);
 }
+
+/* ---------- tu año en Mi Música (resumen anual) ---------- */
+// Cada vez que escuchas algo se guarda: qué canción, cuándo y cuántos segundos. Empieza a contar el día que llega esta función.
+const WRAP_START = 'mm-wrapStart';
+if (!localStorage.getItem(WRAP_START)) localStorage.setItem(WRAP_START, Date.now());
+let L = null, lastT = null;
+function listenTick() {
+  const s = cur(); if (audio.paused || !s) { lastT = null; return; }
+  const t = audio.currentTime;
+  if (lastT != null) { const d = t - lastT;
+    if (d > 0 && d < 3) { if (!L || L.s !== s.id) { endListen(false); L = { k: uid(), t: Date.now(), s: s.id, ti: s.title, ar: mainArtist(s), al: s.album || '', ge: s.genre || '', sec: 0, saved: 0, end: false }; }
+      L.sec += d; if (L.sec - L.saved >= 15) saveListen(); } }
+  lastT = t;
+}
+function saveListen() { if (!L || L.sec < 5) return; L.saved = L.sec; const { saved, ...r } = L; r.sec = Math.round(r.sec); DB.put('listens', r).catch(() => {}); }
+function endListen(done) { if (L) { if (done) L.end = true; saveListen(); } L = null; lastT = null; }
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveListen(); });
+addEventListener('pagehide', saveListen);
+
+const DAY = 864e5, YEAR = 365 * DAY;
+const wrapStart = () => +localStorage.getItem(WRAP_START) || Date.now();
+const dFmt = (t, y) => new Date(t).toLocaleDateString('es-MX', { day: 'numeric', month: 'short', ...(y ? { year: 'numeric' } : {}) });
+function wrapPeriods() { const st = wrapStart(), out = [];
+  for (let a = st; a < Date.now(); a += YEAR) out.push({ from: a, to: a + YEAR, done: a + YEAR <= Date.now() });
+  return out.length ? out : [{ from: st, to: st + YEAR, done: false }]; }
+const dayKey = t => { const d = new Date(t); return d.getFullYear() * 1e4 + (d.getMonth() + 1) * 100 + d.getDate(); };
+const topBy = (m, n = 5) => [...m.entries()].sort((a, b) => b[1].v - a[1].v || b[1].n - a[1].n).slice(0, n);
+function bump(m, k, v, extra) { if (!k) return; const o = m.get(k) || m.set(k, { v: 0, n: 0, ...extra }).get(k); o.v += v; o.n++; }
+function wrapStats(ls, per) {
+  ls = ls.filter(l => l.t >= per.from && l.t < per.to).sort((a, b) => a.t - b.t);
+  const St = { per, mins: 0, plays: 0, n: ls.length };
+  if (!ls.length) return St;
+  const songsM = new Map(), arts = new Map(), albs = new Map(), gens = new Map(), days = new Map(), hours = new Array(24).fill(0), wd = new Array(7).fill(0), months = new Map(), skips = new Map(), sameDay = new Map(), langs = { es: 0, en: 0 };
+  for (const l of ls) { const m = l.sec / 60, played = l.end || l.sec >= 30, s = byId.get(l.s); St.mins += m; if (played) St.plays++;
+    const ar = s ? mainArtist(s) : l.ar, al = s?.album || l.al, ge = s?.genre || l.ge, h = new Date(l.t);
+    bump(songsM, l.s, played ? 1 : 0, { ti: s?.title || l.ti, ar, mins: 0 }); songsM.get(l.s).mins += m;
+    bump(arts, norm(ar), m, { name: ar, sid: l.s }); if (al) bump(albs, norm(al) + '|' + norm(ar), m, { name: al, ar, sid: l.s }); if (ge) bump(gens, ge, m, { name: ge });
+    bump(days, dayKey(l.t), m, { t: l.t }); hours[h.getHours()] += m; wd[h.getDay()] += m; bump(months, h.getFullYear() * 100 + h.getMonth(), m, { t: l.t });
+    if (!played) bump(skips, l.s, 1, { ti: s?.title || l.ti, ar }); if (played) bump(sameDay, dayKey(l.t) + '|' + l.s, 1, { t: l.t, s: l.s, ti: s?.title || l.ti, ar });
+    if (s) { const lg = songLang(s); if (lg === 'es' || lg === 'en') langs[lg] += m; } }
+  St.topSongs = topBy(songsM).filter(x => x[1].v > 0).map(([id, o]) => ({ id, ...o }));
+  St.topArts = topBy(arts).map(([, o]) => o); St.topAlbs = topBy(albs, 3).map(([, o]) => o); St.topGens = topBy(gens, 5).map(([, o]) => o);
+  St.nSongs = songsM.size; St.nArts = arts.size; St.daysOn = days.size;
+  const span = Math.max(1, Math.ceil((Math.min(Date.now(), per.to) - per.from) / DAY)); St.span = span;
+  const ks = [...days.keys()].sort((a, b) => a - b); let best = 1, run = 1;   // racha de días seguidos
+  for (let i = 1; i < ks.length; i++) { const a = new Date(days.get(ks[i - 1]).t), b = new Date(days.get(ks[i]).t); a.setHours(12, 0, 0, 0); b.setHours(12, 0, 0, 0);
+    run = Math.round((b - a) / DAY) === 1 ? run + 1 : 1; best = Math.max(best, run); } St.streak = ks.length ? best : 0;
+  St.bigDay = topBy(days, 1)[0]?.[1];
+  const parts = [['madrugada', 0, 6], ['mañana', 6, 12], ['tarde', 12, 19], ['noche', 19, 24]].map(([n, a, b]) => ({ n, v: hours.slice(a, b).reduce((x, y) => x + y, 0) }));
+  St.partOfDay = parts.sort((a, b) => b.v - a.v)[0].n; St.peakHour = hours.indexOf(Math.max(...hours));
+  St.weekday = ['domingos', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábados'][wd.indexOf(Math.max(...wd))];
+  St.topMonth = months.size > 1 ? topBy(months, 1)[0][1] : null;
+  St.skip = topBy(skips, 1)[0]?.[1]; if (St.skip && St.skip.v < 3) St.skip = null;
+  St.loop = topBy(sameDay, 1)[0]?.[1]; if (St.loop && St.loop.v < 3) St.loop = null;
+  St.first = ls[0]; St.firstSong = byId.get(ls[0].s);
+  St.newSongs = songs.filter(x => x.added >= per.from && x.added < per.to).length;
+  const lt = langs.es + langs.en; St.langEs = lt > 5 ? Math.round(langs.es / lt * 100) : null;
+  return St;
+}
+const PERSONA = { madrugada: ['Alma de madrugada', 'Cuando todos duermen, tú le subes el volumen.'], mañana: ['Arranque musical', 'Tus mañanas empiezan con soundtrack.'],
+  tarde: ['Tardes con ritmo', 'Tu música se enciende en la tarde.'], noche: ['Corazón nocturno', 'La noche es cuando más te acompaña tu música.'] };
+const nf = n => Math.round(n).toLocaleString('es-MX');
+let wrapCache = null;
+async function getWrap(pi) { const per = wrapPeriods()[pi]; let ls = []; try { ls = await DB.all('listens'); } catch {} return wrapStats(ls, per); }
+function wrapCardHTML() {
+  const ps = wrapPeriods(), last = ps.at(-1), prevDone = ps.filter(p => p.done).at(-1);
+  const left = Math.max(0, Math.ceil((last.to - Date.now()) / DAY));
+  return `<button class="wrapCard" data-act="wrapOpen" data-p="${ps.length - 1}"><span class="wrapGlow"></span>
+    <small>Tu año en Mi Música</small><b>${dFmt(last.from)} – ${dFmt(last.to, true)}</b>
+    <span>${left ? `Faltan ${left} día${left === 1 ? '' : 's'} para el resumen completo · tócalo para ver cómo vas` : 'Tu resumen está listo'}</span></button>
+    ${prevDone && prevDone !== last ? `<button class="pill" data-act="wrapOpen" data-p="${ps.indexOf(prevDone)}" style="margin:0 16px 8px">Ver tu año ${dFmt(prevDone.from)} – ${dFmt(prevDone.to, true)}</button>` : ''}`;
+}
+/* las diapositivas */
+const cov = (id, cls = '') => { const s = byId.get(id); return s ? artFor(s, cls) : `<span class="art ${cls}"></span>`; };
+function wrapSlides(St) {
+  const P0 = St.per, sl = [], fin = P0.done ? 'tu año' : 'tu año hasta hoy';
+  sl.push({ c: 'w1', h: `<small>${dFmt(P0.from, true)} – ${P0.done ? dFmt(P0.to, true) : 'hoy'}</small><h1>Tu año en<br>Mi Música</h1><p>${P0.done ? 'Así sonó tu año.' : `Vas ${St.span} día${St.span === 1 ? '' : 's'} de 365. Así va sonando ${fin}.`}</p><p class="hint">Toca para continuar</p>` });
+  if (St.mins < 1) { sl.push({ c: 'w2', h: `<h2>Aún no hay suficiente música</h2><p>Cada canción que escuches desde hoy cuenta. Vuelve en unos días y aquí verás tus canciones, artistas y momentos favoritos.</p>` }); return sl; }
+  const hrs = St.mins / 60;
+  sl.push({ c: 'w2', h: `<p>Escuchaste</p><div class="big" data-count="${Math.round(St.mins)}">${nf(St.mins)}</div><p>minutos de música</p>
+    <p class="sub">${hrs >= 24 ? `Eso es más de ${Math.floor(hrs / 24)} día${hrs >= 48 ? 's' : ''} completo${hrs >= 48 ? 's' : ''} sin parar.` : hrs >= 2 ? `Como ${Math.round(hrs / 2)} película${hrs >= 4 ? 's' : ''} seguidas.` : 'Y apenas vamos empezando.'} ${St.plays} canciones escuchadas, ${St.nSongs} distintas.</p>` });
+  if (St.topSongs[0]) { const t = St.topSongs[0];
+    sl.push({ c: 'w3', h: `<p>Tu canción del año</p>${cov(t.id, 'wcov')}<h2>${esc(t.ti)}</h2><p>${esc(t.ar)}</p><p class="sub">La escuchaste ${t.v} ${t.v === 1 ? 'vez' : 'veces'} · ${nf(t.mins)} min</p>` }); }
+  if (St.topSongs.length > 1) sl.push({ c: 'w4', h: `<p>Tus canciones más escuchadas</p><ol class="wlist">${St.topSongs.map((t, i) => `<li><span class="n">${i + 1}</span>${cov(t.id)}<span class="txt"><b>${esc(t.ti)}</b><small>${esc(t.ar)} · ${t.v} ${t.v === 1 ? 'vez' : 'veces'}</small></span></li>`).join('')}</ol>
+    <button class="pill acc" data-w="playTop">▶ Escuchar tu top</button>` });
+  if (St.topArts[0]) { const a = St.topArts[0];
+    sl.push({ c: 'w5', h: `<p>Tu artista del año</p>${cov(a.sid, 'wcov round')}<h2>${esc(a.name)}</h2><p class="sub">${nf(a.v)} minutos juntos${St.nArts > 1 ? ` · de ${St.nArts} artistas que escuchaste` : ''}</p>` });
+    if (St.topArts.length > 1) sl.push({ c: 'w6', h: `<p>Tus artistas favoritos</p><ol class="wlist">${St.topArts.map((a, i) => `<li><span class="n">${i + 1}</span>${cov(a.sid, 'round')}<span class="txt"><b>${esc(a.name)}</b><small>${nf(a.v)} min</small></span></li>`).join('')}</ol>` }); }
+  if (St.topGens.length) { const mx = St.topGens[0].v;
+    sl.push({ c: 'w7', h: `<p>Tus géneros</p><h2>${esc(St.topGens[0].name)}</h2><div class="wbars">${St.topGens.map(g => `<div><span>${esc(g.name)}</span><i style="--w:${Math.max(6, g.v / mx * 100)}%"></i></div>`).join('')}</div>${St.langEs != null ? `<p class="sub">${St.langEs}% en español · ${100 - St.langEs}% en inglés</p>` : ''}` }); }
+  if (St.topAlbs[0]) { const a = St.topAlbs[0]; sl.push({ c: 'w3', h: `<p>Tu álbum del año</p>${cov(a.sid, 'wcov')}<h2>${esc(a.name)}</h2><p>${esc(a.ar)}</p><p class="sub">${nf(a.v)} minutos</p>` }); }
+  const pe = PERSONA[St.partOfDay];
+  sl.push({ c: 'w8', h: `<p>Tu momento</p><h2>${pe[0]}</h2><p>${pe[1]}</p><p class="sub">Tu hora favorita: ${St.peakHour}:00 · Escuchas más los ${St.weekday}.</p>` });
+  sl.push({ c: 'w2', h: `<p>Constancia</p><div class="big" data-count="${St.daysOn}">${St.daysOn}</div><p>día${St.daysOn === 1 ? '' : 's'} con música${St.span > 1 ? ` de ${St.span}` : ''}</p>
+    <p class="sub">${St.streak > 1 ? `Tu mejor racha: ${St.streak} días seguidos.` : ''} ${St.bigDay ? `Tu día más musical: ${dFmt(St.bigDay.t)}, con ${nf(St.bigDay.v)} minutos.` : ''}${St.topMonth ? ` Tu mes: ${new Date(St.topMonth.t).toLocaleDateString('es-MX', { month: 'long' })}.` : ''}</p>` });
+  const facts = [];
+  if (St.loop) facts.push(`Un día escuchaste <b>${esc(St.loop.ti)}</b> ${St.loop.v} veces en un solo día. Se entiende.`);
+  if (St.skip) facts.push(`La que más saltaste: <b>${esc(St.skip.ti)}</b> (${St.skip.v} veces). ¿Le damos otra oportunidad?`);
+  if (St.newSongs) facts.push(`Agregaste <b>${St.newSongs}</b> canciones nuevas a tu biblioteca.`);
+  if (St.firstSong) facts.push(`Todo empezó con <b>${esc(St.firstSong.title)}</b> el ${dFmt(St.first.t)}.`);
+  if (facts.length) sl.push({ c: 'w4', h: `<p>Datos curiosos</p><ul class="wfacts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>` });
+  sl.push({ c: 'w9', h: `<p>${P0.done ? 'Tu año' : 'Tu año hasta hoy'}</p><canvas id="wShare" width="1080" height="1350"></canvas>
+    <div class="wbtns"><button class="pill acc" data-w="share">Compartir</button><button class="pill" data-w="mkpl">Crear playlist con tu top</button></div>` });
+  return sl;
+}
+let W = null;
+async function openWrap(pi) {
+  const St = await getWrap(pi); const sl = wrapSlides(St); W = { St, sl, i: 0 };
+  const el = $('#wrap'); el.hidden = false; document.body.style.overflow = 'hidden';
+  el.innerHTML = `<div class="wbar">${sl.map(() => '<i></i>').join('')}</div><button class="icon wclose" data-w="close" aria-label="Cerrar"><svg><use href="#i-x"/></svg></button><div class="wstage"></div>`;
+  showSlide(0);
+}
+function closeWrap() { $('#wrap').hidden = true; $('#wrap').innerHTML = ''; document.body.style.overflow = ''; W = null; }
+function showSlide(i) {
+  if (!W) return; if (i < 0) i = 0; if (i >= W.sl.length) return closeWrap(); W.i = i;
+  const el = $('#wrap'), s = W.sl[i]; el.className = 'wrap ' + s.c;
+  el.querySelectorAll('.wbar i').forEach((b, k) => b.className = k < i ? 'on' : k === i ? 'now' : '');
+  const st = el.querySelector('.wstage'); st.innerHTML = `<div class="wslide">${s.h}</div>`;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  for (const c of st.querySelectorAll('[data-count]')) { const to = +c.dataset.count; if (reduce || to < 10) continue; const t0 = performance.now();
+    const f = now => { const k = Math.min(1, (now - t0) / 1200); c.textContent = nf(to * (1 - Math.pow(1 - k, 3))); if (k < 1 && c.isConnected) requestAnimationFrame(f); }; requestAnimationFrame(f); }
+  if (st.querySelector('#wShare')) drawShare(st.querySelector('#wShare'), W.St);
+}
+function imgOf(id) { const s = byId.get(id); if (!s?.cover) return Promise.resolve(null);
+  return new Promise(r => { const im = new Image(); im.onload = () => r(im); im.onerror = () => r(null); im.src = coverURL.get(s.id) || URL.createObjectURL(s.cover); }); }
+async function drawShare(c, St) {
+  const g = c.getContext('2d'), W0 = c.width, H = c.height;
+  const bg = g.createLinearGradient(0, 0, W0, H); bg.addColorStop(0, '#0f5a5c'); bg.addColorStop(.55, '#123a3f'); bg.addColorStop(1, '#5a3a2c'); g.fillStyle = bg; g.fillRect(0, 0, W0, H);
+  const glow = g.createRadialGradient(W0 * .85, 120, 20, W0 * .85, 120, 520); glow.addColorStop(0, '#ffbf8f88'); glow.addColorStop(1, '#ffbf8f00'); g.fillStyle = glow; g.fillRect(0, 0, W0, H);
+  const font = (w, s) => `${w} ${s}px -apple-system, "SF Pro Display", "Helvetica Neue", Arial, sans-serif`;
+  const fit = (t, max) => { let x = t; while (g.measureText(x).width > max && x.length > 1) x = x.slice(0, -2) + '…'; return x; };
+  g.fillStyle = '#eefcf9'; g.font = font(600, 34); g.fillText(St.per.done ? 'MI AÑO EN MI MÚSICA' : 'MI AÑO EN MI MÚSICA · HASTA HOY', 72, 110);
+  g.font = font(400, 30); g.fillStyle = '#cfe9e4'; g.fillText(`${dFmt(St.per.from, true)} – ${St.per.done ? dFmt(St.per.to, true) : dFmt(Date.now(), true)}`, 72, 156);
+  const im = St.topSongs?.[0] ? await imgOf(St.topSongs[0].id) : null; let y = 210;
+  if (im) { g.save(); const r = 28, x = 72, s = 420; g.beginPath(); g.roundRect ? g.roundRect(x, y, s, s, r) : g.rect(x, y, s, s); g.clip(); g.drawImage(im, x, y, s, s); g.restore(); }
+  else { const gg = g.createLinearGradient(72, y, 492, y + 420); gg.addColorStop(0, '#3fdcc4'); gg.addColorStop(1, '#ffbf8f'); g.fillStyle = gg; g.fillRect(72, y, 420, 420); }
+  g.fillStyle = '#eefcf9'; g.font = font(500, 30); g.fillText('Minutos escuchados', 540, y + 50); g.font = font(800, 110); g.fillText(nf(St.mins || 0), 540, y + 160);
+  g.font = font(500, 30); g.fillText('Género favorito', 540, y + 250); g.font = font(800, 54); g.fillText(fit(St.topGens?.[0]?.name || '—', 470), 540, y + 315);
+  g.font = font(500, 30); g.fillText('Tu momento', 540, y + 375); g.font = font(700, 38); g.fillText(fit(PERSONA[St.partOfDay || 'noche'][0], 470), 540, y + 420);
+  y += 520;
+  const col = (title, list, x) => { g.fillStyle = '#cfe9e4'; g.font = font(600, 32); g.fillText(title, x, y);
+    list.slice(0, 5).forEach((t, i) => { g.fillStyle = '#eefcf9'; g.font = font(800, 40); g.fillText(String(i + 1), x, y + 80 + i * 78); g.font = font(600, 38); g.fillText(fit(t, 400), x + 46, y + 80 + i * 78); }); };
+  col('Top canciones', (St.topSongs || []).map(t => t.ti), 72); col('Top artistas', (St.topArts || []).map(a => a.name), 560);
+  g.fillStyle = '#9fd8cf'; g.font = font(600, 30); g.fillText('Mi Música', 72, H - 70);
+}
+async function wrapAction(a) {
+  const St = W?.St; if (!St) return;
+  if (a === 'close') return closeWrap();
+  if (a === 'playTop') { const ids = St.topSongs.map(t => t.id).filter(id => byId.has(id)); if (ids.length) playQueue(ids, 0, 'Tu top del año', false); return; }
+  if (a === 'mkpl') { const name = 'Mi top ' + dFmt(St.per.from) + ' – ' + (St.per.done ? dFmt(St.per.to, true) : 'hoy');
+    const ls = (await DB.all('listens')).filter(l => l.t >= St.per.from && l.t < St.per.to), m = new Map();
+    for (const l of ls) if ((l.end || l.sec >= 30) && byId.has(l.s)) m.set(l.s, (m.get(l.s) || 0) + 1);
+    const ids = [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 50).map(x => x[0]); if (!ids.length) return toast('Aún no hay canciones en tu top');
+    const p = { id: uid(), name, items: ids.map(id => ({ songId: id, title: byId.get(id).title, artist: byId.get(id).artist })), created: Date.now() };
+    playlists.push(p); await DB.put('playlists', p); toast(`Playlist «${name}» creada con ${ids.length} canciones`, 3000); return; }
+  if (a === 'share') { const c = $('#wShare'); const blob = await new Promise(r => c.toBlob(r, 'image/png')); const f = new File([blob], 'mi-ano-en-mi-musica.png', { type: 'image/png' });
+    if (navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f], title: 'Mi año en Mi Música' }); } catch {} }
+    else { const u = URL.createObjectURL(blob), l = document.createElement('a'); l.href = u; l.download = f.name; l.click(); setTimeout(() => URL.revokeObjectURL(u), 4000); } }
+}
+$('#wrap').addEventListener('click', e => {
+  const b = e.target.closest('[data-w]'); if (b) { e.stopPropagation(); return wrapAction(b.dataset.w); }
+  if (e.target.closest('canvas')) return;
+  const x = e.clientX / innerWidth; showSlide(W.i + (x < .3 ? -1 : 1));
+});
+addEventListener('keydown', e => { if (!W) return; if (e.key === 'ArrowRight') showSlide(W.i + 1); else if (e.key === 'ArrowLeft') showSlide(W.i - 1); else if (e.key === 'Escape') closeWrap(); });
 
 /* ---------- recomendaciones para comprar ---------- */
 // 1. Tu perfil: cada artista pesa por cuántas canciones tienes y cuántas veces las escuchas.
@@ -1183,7 +1352,7 @@ async function preloadNext() {
   P.pre = { id, url: URL.createObjectURL(new Blob([buf], { type: byId.get(id).type || 'audio/mpeg' })) };
 }
 async function loadCurrent(play, at = 0) {
-  const s = cur(); if (!s) return; P.needLoad = false;
+  const s = cur(); if (!s) return; P.needLoad = false; endListen(false);
   let url;
   if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
   else { let buf;
@@ -1217,7 +1386,7 @@ function prev() {
 }
 const startPlay = () => { if (P.needLoad) { P.needLoad = false; return loadCurrent(true, P.resumeAt); } return playNow().catch(() => {}); };
 const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? startPlay() : userPause(); };
-audio.addEventListener('ended', () => { if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
+audio.addEventListener('ended', () => { endListen(true);  if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
 audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
   toast(`No pude reproducir "${cur().title}". Paso a la siguiente.`, 3000); if (P.queue.length > 1 && wantPlay) setTimeout(() => next(true), 600); });
 audio.addEventListener('play', updatePlayIcons); audio.addEventListener('pause', () => { updatePlayIcons(); saveState(); });
@@ -1229,6 +1398,7 @@ audio.addEventListener('timeupdate', () => {
   if (t > 30 && cur()) countPlay(cur());
   syncLyrics(); seek.style.setProperty('--p', (d ? t / d * 100 : 0) + '%');
   if (sleepAt) { if (Date.now() >= sleepAt) { sleepAt = 0; userPause(); toast('Buenas noches'); } updateTimerBtn(); }
+  listenTick();
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveState(); }
   if ('mediaSession' in navigator && d && navigator.mediaSession.setPositionState) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(t, d), playbackRate: 1 }); } catch {}
 });
@@ -1408,7 +1578,7 @@ function render() {
   } else if (view.tab === 'recs') {
     $('#viewTitle').textContent = 'Para ti';
     if (recs && !recBusy) top.innerHTML = '<button class="icon" data-act="recGo" aria-label="Actualizar"><svg><use href="#i-refresh"/></svg></button>';
-    main.innerHTML = recsHTML();
+    main.innerHTML = wrapCardHTML() + recsHTML();
     if (navigator.onLine && !recBusy && recs && (recs.sig !== libSig() && Date.now() - recs.at > 864e5 || Date.now() - recs.at > 7 * 864e5)) setTimeout(() => loadRecs(), 300);
   } else if (view.tab === 'albums') {
     $('#viewTitle').textContent = 'Álbumes';
@@ -1520,6 +1690,8 @@ function helpHTML() {
   <p>La pestaña <b>Para ti</b> mira qué artistas tienes y cuáles escuchas más, busca artistas parecidos (con Deezer) y te sugiere canciones y los álbumes que tienes a medias (con iTunes). Toca ▶ para oír 30 segundos y 🛒 para ver dónde comprar. Para usarla en esta app conviene <b>Bandcamp</b> o <b>Qobuz</b>, que te dan el archivo; lo que compras en iTunes se queda en la app Música. Si algo no te gusta, ábrelo y toca «No me interesa».</p>
   <h2>Playlists por idioma</h2>
   <p>En Playlists toca <b>Playlists por idioma</b>: la app revisa la letra de cada canción y arma «En español» y «En inglés». Si una queda mal, cámbiala en sus ··· → «Idioma». Al volver a tocarlo, las dos listas se actualizan con tu música nueva.</p>
+  <h2>Tu año en Mi Música</h2>
+  <p>Desde el día que llegó esta función, la app anota lo que escuchas (solo en tu teléfono). En <b>Para ti</b> toca <b>Tu año en Mi Música</b> para ver tus minutos, tu canción, artista, álbum y género del año, tu momento del día, tus rachas y datos curiosos. Puedes verlo cuando quieras para saber cómo vas; al cumplirse el año queda tu resumen completo y empieza uno nuevo. La última pantalla se puede compartir como imagen. Tu historial se guarda también en los respaldos.</p>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -1558,6 +1730,7 @@ document.addEventListener('click', async e => {
     else if (act === 'backup') backupMenu();
     else if (act === 'restore') { const i = $('#bkPick'); i.value = ''; i.click(); }
     else if (act === 'recGo') loadRecs(true);
+    else if (act === 'wrapOpen') openWrap(+e.target.closest('[data-act]').dataset.p);
     else if (act === 'langPl') { if (songs.length) langPlaylists(); else toast('Primero agrega canciones'); }
     else if (act === 'recReset') { recNo.clear(); lsSet(REC_NO, []); render(); }
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
