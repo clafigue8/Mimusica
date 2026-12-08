@@ -563,6 +563,46 @@ async function fetchAllLyrics() {
     try { const l = await fetchLyrics(todo[i]); if (!l.none) ok++; } catch { if (!navigator.onLine) break; } await sleep(250); }
   toast(`Listo: ${ok} letra${ok === 1 ? '' : 's'} guardada${ok === 1 ? '' : 's'}${todo.length - ok ? ` · ${todo.length - ok} sin letra disponible` : ''}`, 4000);
 }
+/* ---------- idioma de cada canción ---------- */
+// Cuenta palabras muy comunes de cada idioma en la letra (o, si no hay letra, en el título).
+const ES_W = new Set('de la que el en y los se del las un por con no una su para es al lo como mas o pero sus le ya fue este ha si porque esta son entre cuando muy sin sobre ser tambien me hasta hay donde quien desde todo nos durante todos uno les ni contra otros ese eso ante ellos e esto mi antes algunos que unos yo otro otras otra el tanto esa estos mucho quienes nada muchos cual poco ella estar estas algunas algo nosotros tu te ti tus quiero amor corazon vida mas noche bebe baby tengo eres estoy voy pa mami asi soy dame dime nunca siempre quiero sabes tus besos'.split(' '));
+const EN_W = new Set('the and you i to a it me my of in is that on your be for we all no so this love just what with but don\'t like know im i\'m can get got oh yeah when up out never go now one baby feel she he her his they was are were will would want down make time see say let there been this have if from not do at how night heart way back take only it\'s you\'re can\'t won\'t'.split(' '));
+function detectLang(text) {
+  const w = norm(text).replace(/[^a-z' ]+/g, ' ').split(/\s+/).filter(Boolean); let es = 0, en = 0;
+  for (const x of w) { if (ES_W.has(x)) es++; if (EN_W.has(x) || EN_W.has(x.replace(/'/g, ''))) en++; }
+  es += ((text || '').match(/[ñáéíóú¿¡]/gi) || []).length * .5;
+  const tot = es + en; if (tot < (w.length > 40 ? 8 : 2)) return null;
+  return es / tot > .62 ? 'es' : en / tot > .62 ? 'en' : null;
+}
+const lyricsText = s => s.lyrics ? (s.lyrics.plain || (s.lyrics.synced || '').replace(/\[[\d:.]+\]/g, '')) : '';
+function songLang(s) {
+  if (s.lang) return s.lang;                                   // lo que elegiste a mano manda
+  if (s.lyrics?.inst) return 'inst';
+  return detectLang(lyricsText(s)) || (detectLang(s.title + ' ' + s.title) || null);
+}
+async function langPlaylists() {
+  let todo = songs.filter(x => !x.lang && !detectLang(lyricsText(x)) && needsLyrics(x));
+  if (todo.length && navigator.onLine) {   // sin letra no hay forma segura de saber el idioma: las bajo primero
+    for (let i = 0; i < todo.length; i++) { toast(`Revisando letras: ${i + 1} de ${todo.length}…`, 0);
+      try { await fetchLyrics(todo[i]); } catch { if (!navigator.onLine) break; } await sleep(200); }
+  }
+  const res = new Map(songs.map(x => [x.id, songLang(x)]));
+  // si no se supo, usa el idioma que más canta ese artista en tus otras canciones
+  const byArt = new Map(); for (const x of songs) { const l = res.get(x.id); if (l !== 'es' && l !== 'en') continue; const k = norm(mainArtist(x)); const o = byArt.get(k) || byArt.set(k, { es: 0, en: 0 }).get(k); o[l]++; }
+  for (const x of songs) if (!res.get(x.id)) { const o = byArt.get(norm(mainArtist(x))); if (o && o.es !== o.en) res.set(x.id, o.es > o.en ? 'es' : 'en'); }
+  const es = songs.filter(x => res.get(x.id) === 'es'), en = songs.filter(x => res.get(x.id) === 'en'), unk = songs.filter(x => !res.get(x.id));
+  const put = async (name, list) => { let p = playlists.find(q => q.auto === name);
+    if (!p) { p = { id: uid(), name, items: [], created: Date.now(), auto: name }; playlists.push(p); }
+    p.items = list.map(x => ({ songId: x.id, title: x.title, artist: x.artist })); await DB.put('playlists', p); return p; };
+  if (es.length) await put('En español', es); if (en.length) await put('En inglés', en);
+  render(); toast('', 1);
+  await openDialog(`<h3>Playlists por idioma</h3>
+    <p><b>En español:</b> ${es.length} canciones<br><b>En inglés:</b> ${en.length} canciones${songs.filter(x => res.get(x.id) === 'inst').length ? `<br>Instrumentales (no entran): ${songs.filter(x => res.get(x.id) === 'inst').length}` : ''}</p>
+    ${unk.length ? `<p>No pude saber el idioma de ${unk.length}: ${unk.slice(0, 8).map(x => '«' + esc(x.title) + '»').join(', ')}${unk.length > 8 ? '…' : ''}. Elige su idioma en sus ··· → «Idioma» y vuelve a tocar «Playlists por idioma».</p>` : ''}
+    <p>Si alguna quedó en la lista equivocada, cámbiala igual: ··· → «Idioma».</p>
+    <div class="dlgBtns"><button class="pill acc" type="button" data-close>Listo</button></div>`);
+}
+
 let lyrLines = [], lyrIdx = -1, lyrFor = null, lyrPlain = '';
 const LYR_MSG = { loading: 'Buscando letra…', offline: 'Sin internet. La letra se descarga cuando tengas conexión y luego queda guardada.',
   error: 'No pude conectarme. Intenta de nuevo.', inst: 'Canción instrumental: no tiene letra.', none: 'No encontré la letra de esta canción.' };
@@ -1210,8 +1250,11 @@ async function songMenu(s) {
     { label: 'Buscar portada en internet', value: 'net' },
     { label: 'Calidad: ' + (grade(s) ? grade(s).label + (s.q.kbps ? ' (' + s.q.kbps + ' kbps)' : '') : 'ver detalles'), value: 'qual' },
     { label: 'Género: ' + (s.genre || 'sin género') + ' → cambiar', value: 'genre' },
+    { label: 'Idioma: ' + ({ es: 'español', en: 'inglés', otro: 'otro', inst: 'instrumental' }[songLang(s)] || 'no sé') + ' → cambiar', value: 'lang' },
     { label: 'Editar nombre y artista', value: 'edit' }, { label: 'Eliminar del teléfono', value: 'del', danger: true }]);
   if (a === 'lyr') { if (cur() !== s) playQueue([s.id], 0, ''); $('#player').hidden = false; updateNow(); if (!$('#player').classList.contains('showLyr')) $('#pLyrics').click(); return; }
+  if (a === 'lang') { const l = await choose('Idioma de «' + s.title + '»', [{ label: 'Español', value: 'es' }, { label: 'Inglés', value: 'en' }, { label: 'Otro idioma', value: 'otro' }]);
+    if (l) { s.lang = l; await DB.put('songs', s); if (playlists.some(p => p.auto)) langPlaylists(); else toast('Listo'); } return; }
   if (a === 'net') return fetchCovers(s.album ? sameAlbum(s) : [s], true);
   if (a === 'qual') { if (!s.q) { const buf = await DB.get('files', s.id); if (buf) { s.q = await audioInfo(new Blob([buf]), s.duration, s.cover ? s.cover.size : 0); await DB.put('songs', s); } } return qualityDialog(s); }
   if (a === 'genre') return setGenre([s], await pickGenre('Género de «' + s.title + '»', s.genre));
@@ -1354,7 +1397,7 @@ function render() {
   } else if (view.tab === 'playlists') {
     $('#viewTitle').textContent = 'Playlists';
     top.innerHTML = '<button class="icon" data-act="newPl" aria-label="Nueva playlist"><svg><use href="#i-plus"/></svg></button>';
-    main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newPl"><svg><use href="#i-plus"/></svg>Nueva playlist</button><button class="pill" data-act="importList">Importar lista de Spotify</button></div>` +
+    main.innerHTML = `<div class="bar"><button class="pill acc" data-act="newPl"><svg><use href="#i-plus"/></svg>Nueva playlist</button><button class="pill" data-act="importList">Importar lista de Spotify</button><button class="pill" data-act="langPl">Playlists por idioma</button></div>` +
       (playlists.length ? `<ul class="list">${playlists.map(p => { const have = p.items.filter(x => x.songId).length, miss = p.items.length - have;
         return `<li class="row" data-pl="${p.id}">${plArt(p, 'lg')}<span class="txt"><b>${esc(p.name)}</b>
           <small>${p.items.length} canciones${miss ? ` · faltan ${miss}` : ''}</small></span><svg style="color:var(--mute);transform:rotate(180deg)"><use href="#i-back"/></svg></li>`; }).join('')}</ul>`
@@ -1416,6 +1459,8 @@ function helpHTML() {
   <div class="bar" style="padding:0"><button class="pill acc" data-act="netCovers">Buscar portadas</button><button class="pill" data-act="netLyrics">Descargar todas las letras</button></div>
   <h2>Para ti: música para comprar</h2>
   <p>La pestaña <b>Para ti</b> mira qué artistas tienes y cuáles escuchas más, busca artistas parecidos (con Deezer) y te sugiere canciones y los álbumes que tienes a medias (con iTunes). Toca ▶ para oír 30 segundos y 🛒 para ver dónde comprar. Para usarla en esta app conviene <b>Bandcamp</b> o <b>Qobuz</b>, que te dan el archivo; lo que compras en iTunes se queda en la app Música. Si algo no te gusta, ábrelo y toca «No me interesa».</p>
+  <h2>Playlists por idioma</h2>
+  <p>En Playlists toca <b>Playlists por idioma</b>: la app revisa la letra de cada canción y arma «En español» y «En inglés». Si una queda mal, cámbiala en sus ··· → «Idioma». Al volver a tocarlo, las dos listas se actualizan con tu música nueva.</p>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -1454,6 +1499,7 @@ document.addEventListener('click', async e => {
     else if (act === 'backup') backupMenu();
     else if (act === 'restore') { const i = $('#bkPick'); i.value = ''; i.click(); }
     else if (act === 'recGo') loadRecs(true);
+    else if (act === 'langPl') { if (songs.length) langPlaylists(); else toast('Primero agrega canciones'); }
     else if (act === 'recReset') { recNo.clear(); lsSet(REC_NO, []); render(); }
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
