@@ -1103,7 +1103,7 @@ let unlocked = false;
 document.addEventListener('touchend', unlock, true); document.addEventListener('click', unlock, true);
 function unlock() {
   if (unlocked) return; unlocked = true;
-  if (!audio.src) { audio.src = SILENT; audio.play().then(() => audio.pause()).catch(() => {}); }
+  if (!audio.src && !cur()) { audio.src = SILENT; audio.play().then(() => { if (audio.src === SILENT) audio.pause(); }).catch(() => {}); }
 }
 const cur = () => byId.get(P.queue[P.order[P.qi]]);
 /* historial: lo que sonó hace poco se manda al final del aleatorio */
@@ -1171,7 +1171,7 @@ async function preloadNext() {
   P.pre = { id, url: URL.createObjectURL(new Blob([buf], { type: byId.get(id).type || 'audio/mpeg' })) };
 }
 async function loadCurrent(play, at = 0) {
-  const s = cur(); if (!s) return;
+  const s = cur(); if (!s) return; P.needLoad = false;
   let url;
   if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
   else { const buf = await DB.get('files', s.id);
@@ -1195,7 +1195,8 @@ function prev() {
   if (audio.currentTime > 3 || P.qi <= 0) { audio.currentTime = 0; return; }
   P.qi--; loadCurrent(true);
 }
-const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? playNow().catch(() => {}) : userPause(); };
+const startPlay = () => { if (P.needLoad) { P.needLoad = false; return loadCurrent(true, P.resumeAt); } return playNow().catch(() => {}); };
+const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? startPlay() : userPause(); };
 audio.addEventListener('ended', () => { if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
 audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
   toast(`No pude reproducir "${cur().title}". Paso a la siguiente.`, 3000); if (P.queue.length > 1 && wantPlay) setTimeout(() => next(true), 600); });
@@ -1239,7 +1240,7 @@ function updateNow() {
 function setMediaHandlers() {
   if (!('mediaSession' in navigator)) return;
   const ms = navigator.mediaSession, set = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
-  set('play', () => playNow()); set('pause', () => userPause());
+  set('play', () => startPlay()); set('pause', () => userPause());
   set('seekbackward', null); set('seekforward', null);
   set('previoustrack', prev); set('nexttrack', () => next(false));
   set('seekto', e => { audio.currentTime = e.seekTime; });
@@ -1252,7 +1253,9 @@ function restoreState() {
   try { const s = JSON.parse(localStorage.getItem('mm-player') || 'null'); if (!s || !s.queue?.length) return;
     if (!s.queue.every(id => byId.has(id))) return;
     Object.assign(P, { queue: s.queue, order: s.order, qi: s.qi, shuffle: s.shuffle, repeat: s.repeat, label: s.label });
-    loadCurrent(false, s.t); } catch {}
+    // no leo el archivo todavía (eso hacía lento el arranque): solo muestro la canción; se carga al tocar ▶
+    P.needLoad = true; P.resumeAt = s.t || 0; updateNow();
+    const d = cur()?.duration; if (d) $('#miniProg').style.width = (P.resumeAt / d * 100) + '%'; } catch {}
 }
 
 /* controles */
@@ -1272,7 +1275,7 @@ $('#pRepeat').onclick = () => { P.repeat = { off: 'all', all: 'one', one: 'off' 
   toast({ off: 'Sin repetir', all: 'Repetir todo', one: 'Repetir esta canción' }[P.repeat], 1200); };
 let seeking = false; const seek = $('#seek');
 seek.oninput = () => { seeking = true; seek.style.setProperty('--p', seek.value / 10 + '%'); const d = audio.duration || cur()?.duration || 0; $('#tCur').textContent = fmt(seek.value / 1000 * d); };
-seek.onchange = () => { const d = audio.duration || 0; if (d) audio.currentTime = seek.value / 1000 * d; seeking = false; };
+seek.onchange = () => { if (P.needLoad) { const d0 = cur()?.duration || 0; P.resumeAt = seek.value / 1000 * d0; seeking = false; return; } const d = audio.duration || 0; if (d) audio.currentTime = seek.value / 1000 * d; seeking = false; };
 
 /* ---------- acciones ---------- */
 async function songMenu(s) {
@@ -1588,6 +1591,15 @@ document.addEventListener('click', async e => {
   } catch (e) { $('#main').innerHTML = '<div class="empty"><h2>No se pudo abrir tu biblioteca</h2><p>Abre la app desde su ícono en la pantalla de inicio, no en modo privado.</p></div>'; return; }
   await inferGenres(); render(); restoreState();
   setTimeout(backfillQuality, 1500);
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    const hadSW = !!navigator.serviceWorker.controller; let waitingReload = false;
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    }).catch(() => {});
+    // llegó una versión nueva: recarga sola si no está sonando nada (si está sonando, espera a la pausa)
+    const apply = () => { if (audio.paused && !$('#dlg').open) location.reload(); else waitingReload = true; };
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW) apply(); });
+    audio.addEventListener('pause', () => { if (waitingReload) setTimeout(() => { if (audio.paused) apply(); }, 1500); });
+  }
 })();
 }
