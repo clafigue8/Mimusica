@@ -213,3 +213,27 @@ dialog textarea{min-height:150px;resize:vertical}
 .lyrCard.dim .lyrPrev{height:auto}
 .player.showLyr .lyrCard{display:none}
 .qList .row{cursor:pointer}
+
+/* ---- Para ti ---- */
+h3.sec{margin:18px 18px 8px;font-size:20px}
+.recArts{display:grid;grid-auto-flow:column;grid-auto-columns:128px;gap:14px;overflow-x:auto;padding:2px 16px 10px;scroll-snap-type:x mandatory}
+.recArt{display:flex;flex-direction:column;align-items:center;gap:3px;text-align:center;scroll-snap-align:start}
+.recArt .art.round{width:118px;height:118px;border-radius:50%;margin-bottom:6px;background-color:var(--bg3)}
+.recArt b{font-size:14.5px;font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recArt small{color:var(--mute);font-size:12px;max-width:100%;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.recAl{display:flex;flex-direction:column;gap:2px;text-align:left;scroll-snap-align:start}
+.recAl .art{width:100%;height:auto;aspect-ratio:1;border-radius:12px;margin-bottom:6px;background-color:var(--bg3)}
+.recAl b{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recAl small{color:var(--mute);font-size:13px}
+.recRow{cursor:pointer}.recRow .art{background-color:var(--bg3)}
+.recRow .icon[data-rb=buy]{color:var(--acc2)}
+.recFoot{margin-top:14px}
+.dlgList{max-height:52vh;overflow-y:auto;margin:0 -16px}
+.dlgList .row{padding-left:12px}
+.buy{display:flex;flex-direction:column;gap:10px;margin:12px 0}
+.buyOpt{display:flex;flex-direction:column;gap:3px;padding:12px 14px;border-radius:14px;background:var(--bg3);color:var(--ink);text-decoration:none}
+.buyOpt:first-child{background:var(--grad);color:#06221f}.buyOpt:first-child small{color:#06221fcc}
+.buyOpt small{color:var(--mute);font-size:13px;line-height:1.3}
+.spin{width:34px;height:34px;margin:18px auto;border-radius:50%;border:3px solid var(--bg3);border-top-color:var(--acc);animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation-duration:3s}}

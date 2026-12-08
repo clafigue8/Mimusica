@@ -767,6 +767,178 @@ async function restoreBackup(fileList) {
     <div class="dlgBtns"><button class="pill acc" value="ok">Listo</button></div>`);
 }
 
+/* ---------- recomendaciones para comprar ---------- */
+// 1. Tu perfil: cada artista pesa por cuántas canciones tienes y cuántas veces las escuchas.
+// 2. Deezer da los artistas parecidos a cada uno; un artista sugerido sube si se parece a varios de tus favoritos.
+// 3. De esos artistas, sus canciones más escuchadas. De tus artistas, sus éxitos que aún no tienes.
+// 4. iTunes: qué canciones le faltan a tus álbumes.
+// Se guarda en el teléfono; se actualiza cuando agregas música o tocas «Actualizar».
+const REC = 'mm-recs', REC_NO = 'mm-recNo', DZ_IDS = 'mm-dzIds';
+const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let recs = lsGet(REC, null), recBusy = false, recNo = new Set(lsGet(REC_NO, []));
+let jpN = 0;
+function jsonp(url, ms = 12000) {   // Deezer no permite fetch desde otra página, pero sí JSONP
+  return new Promise((ok, ko) => {
+    const cb = '__dz' + (++jpN) + Date.now().toString(36), sc = document.createElement('script');
+    const fin = () => { clearTimeout(t); delete window[cb]; sc.remove(); };
+    const t = setTimeout(() => { fin(); ko(new Error('timeout')); }, ms);
+    window[cb] = d => { fin(); d && d.error ? ko(new Error(d.error.message || 'deezer')) : ok(d || {}); };
+    sc.onerror = () => { fin(); ko(new Error('net')); };
+    sc.src = url + (url.includes('?') ? '&' : '?') + 'output=jsonp&callback=' + cb; document.head.appendChild(sc);
+  });
+}
+const dz = async path => { for (let i = 0; i < 3; i++) { try { return await jsonp('https://api.deezer.com' + path); } catch (e) { if (i === 2) throw e; await sleep(1200 * (i + 1)); } } };
+async function pool(items, n, fn) { let k = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (k < items.length) { const it = items[k++]; try { await fn(it); } catch {} } })); }
+const tKey = (title, artist) => norm(cleanTitle(title)).replace(/[^a-z0-9]/g, '') + '|' + norm(firstArtist(artist)).replace(/[^a-z0-9]/g, '');
+const recTitle = t => cleanTitle(t).replace(/\s*[(\[][^)\]]*\b(remaster(ed)?|version|versión|mono|stereo|edit)\b[^)\]]*[)\]]/ig, '').trim();
+const dzTrack = x => ({ dz: x.id, title: recTitle(x.title_short || x.title), artist: x.artist?.name || '', album: x.album?.title || '', cover: x.album?.cover_medium || '', preview: x.preview || '', key: tKey(x.title_short || x.title, x.artist?.name) });
+const libSig = () => songs.length + ':' + songs.reduce((t, x) => t + x.id.length, 0);
+function recProfile() {
+  const own = new Map();
+  for (const x of songs) { const a = mainArtist(x); if (!a || /desconocid/i.test(a)) continue; const k = norm(a);
+    if (!own.has(k)) own.set(k, { name: a, w: 0, n: 0 }); const o = own.get(k); o.n++; o.w += 1 + Math.min(plays[x.id] || 0, 20) * .3; }
+  return own;
+}
+async function buildRecs(step) {
+  const own = recProfile(), ownT = new Set(songs.map(x => tKey(x.title, x.artist)));
+  const top = [...own.values()].sort((a, b) => b.w - a.w).slice(0, 14), ids = lsGet(DZ_IDS, {});
+  step('Conociendo tus artistas…');
+  await pool(top, 3, async a => { const k = norm(a.name);
+    if (ids[k] == null) { const r = await dz(`/search/artist?q=${encodeURIComponent(a.name)}&limit=5`);
+      const m = (r.data || []).find(x => norm(x.name) === k) || (r.data || []).find(x => norm(x.name).replace(/^the /, '') === k.replace(/^the /, ''));
+      ids[k] = m ? m.id : 0; }
+    a.id = ids[k]; });
+  lsSet(DZ_IDS, ids);
+  const known = top.filter(a => a.id); if (!known.length) throw new Error('noartists');
+  step('Buscando artistas parecidos…');
+  const cand = new Map();
+  await pool(known, 3, async a => { const r = await dz(`/artist/${a.id}/related?limit=25`);
+    (r.data || []).forEach((x, i) => { const k = norm(x.name); if (own.has(k) || recNo.has('a:' + k)) return;
+      if (!cand.has(k)) cand.set(k, { id: x.id, name: x.name, pic: x.picture_medium || '', fans: x.nb_fan || 0, score: 0, because: [] });
+      const c = cand.get(k); c.score += a.w * (1 - i / 30); c.because.push(a.name); }); });
+  const artists = [...cand.values()].map(c => (c.score *= 1 + .4 * (c.because.length - 1), c)).sort((a, b) => b.score - a.score).slice(0, 12);
+  step('Eligiendo canciones…');
+  await pool(artists, 3, async c => { const r = await dz(`/artist/${c.id}/top?limit=6`); const seen = new Set();
+    c.top = (r.data || []).map(dzTrack).filter(t => !seen.has(t.key) && seen.add(t.key)).slice(0, 5); });
+  await pool(known.slice(0, 8), 3, async a => { const r = await dz(`/artist/${a.id}/top?limit=20`); const seen = new Set();
+    a.more = (r.data || []).map(dzTrack).filter(t => norm(t.artist) === norm(a.name) || norm(firstArtist(t.artist)) === norm(a.name)).filter(t => !ownT.has(t.key) && !seen.has(t.key) && seen.add(t.key)).slice(0, 3); });
+  // mezcla: una de un artista nuevo, una más de los tuyos…
+  const fromNew = artists.filter(c => c.top?.length).map(c => ({ ...c.top[0], why: 'Porque escuchas ' + c.because.slice(0, 2).join(' y ') }));
+  const fromOwn = known.slice(0, 8).flatMap(a => (a.more || []).map((t, i) => ({ ...t, why: 'Más de ' + a.name, r: i }))).sort((a, b) => a.r - b.r);
+  const tracks = [], seenT = new Set(); for (let i = 0; tracks.length < 20 && (i < fromNew.length || i < fromOwn.length); i++)
+    for (const t of [fromNew[i], fromOwn[i]]) if (t && !seenT.has(t.key) && !recNo.has('t:' + t.key)) { seenT.add(t.key); tracks.push(t); }
+  step('Revisando tus álbumes…');
+  const albums = [];
+  const myAl = getAlbums().filter(a => a.songs.length >= 1 && !/desconocid|varios/i.test(a.artist)).sort((a, b) => b.songs.length - a.songs.length).slice(0, 10);
+  for (const al of myAl) { try {
+    const hit = bestMatch(await itunes(al.artist + ' ' + cleanAlbum(al.name), 'album'), { title: '', artist: al.artist, album: al.name }, true); if (!hit) continue;
+    const r = (await getJSON(`https://itunes.apple.com/lookup?id=${hit.collectionId}&entity=song&country=MX`))?.results || [];
+    const tr = r.filter(x => x.wrapperType === 'track'); const have = new Set(al.songs.map(x => norm(cleanTitle(x.title)).replace(/[^a-z0-9]/g, '')));
+    const miss = tr.filter(x => !have.has(norm(cleanTitle(x.trackName)).replace(/[^a-z0-9]/g, '')));
+    if (!miss.length || miss.length === tr.length) continue;
+    albums.push({ key: al.key, title: al.name, artist: al.artist, cover: (hit.artworkUrl100 || '').replace('100x100bb', '300x300bb'), have: tr.length - miss.length, total: tr.length,
+      price: hit.collectionPrice, cur: hit.currency, itunes: hit.collectionViewUrl,
+      missing: miss.map(x => ({ title: x.trackName, artist: x.artistName, album: al.name, price: x.trackPrice, cur: x.currency, itunes: x.trackViewUrl, preview: x.previewUrl, key: tKey(x.trackName, x.artistName) })) });
+  } catch {} }
+  return { at: Date.now(), sig: libSig(), basis: known.slice(0, 5).map(a => a.name), artists, tracks, albums };
+}
+async function loadRecs(force) {
+  if (recBusy) return; if (!navigator.onLine) { toast('Necesitas internet para buscar recomendaciones'); return; }
+  recBusy = true; const st = m => { const e = $('#recStep'); if (e) e.textContent = m; };
+  if (view.tab === 'recs') render();
+  try { recs = await buildRecs(st); lsSet(REC, recs); }
+  catch (e) { toast(e.message === 'noartists' ? 'No reconocí a tus artistas. Revisa que tus canciones tengan artista.' : 'No pude conectarme. Intenta de nuevo.'); }
+  recBusy = false; if (view.tab === 'recs') render();
+}
+const money = (p, c) => p > 0 ? new Intl.NumberFormat('es-MX', { style: 'currency', currency: c || 'MXN' }).format(p) : '';
+const recCover = (url, cls = '') => `<span class="art ${cls}" style="background-image:url('${esc(url)}')"></span>`;
+function recRow(t, i, list) {
+  return `<li class="row recRow" data-r="t" data-l="${list}" data-i="${i}">${recCover(t.cover)}
+    <span class="txt"><b>${esc(t.title)}</b><small>${esc(t.artist)}${t.why ? ' · ' + esc(t.why) : t.price ? ' · ' + money(t.price, t.cur) : ''}</small></span>
+    <button class="icon" data-rb="prev" aria-label="Escuchar 30 segundos"><svg><use href="#i-play"/></svg></button>
+    <button class="icon" data-rb="buy" aria-label="Comprar"><svg><use href="#i-cart"/></svg></button></li>`;
+}
+function recsHTML() {
+  if (recBusy) return `<div class="empty"><h2>Buscando música para ti…</h2><p id="recStep">Empezando…</p><div class="spin"></div></div>`;
+  if (!songs.length) return `<div class="empty"><h2>Primero agrega música</h2><p>Las recomendaciones salen de las canciones que ya tienes.</p></div>`;
+  if (!recs) return `<div class="empty"><h2>Música para comprar</h2><p>Reviso tus artistas y lo que más escuchas, busco artistas parecidos y te digo qué canciones y álbumes te faltan. Necesita internet una vez; luego se queda guardado.</p><button class="pill acc" data-act="recGo">Buscar recomendaciones</button></div>`;
+  const old = recs.sig !== libSig();
+  return `<p class="count">Basado en ${esc(recs.basis.join(', '))}${recs.basis.length >= 5 ? ' y más' : ''}. Toca ▶ para escuchar 30 segundos.</p>
+    ${old ? `<div class="bkCard"><span><b>Agregaste música nueva</b><small>Actualiza para que las sugerencias la tomen en cuenta.</small></span><button class="pill acc" data-act="recGo">Actualizar</button></div>` : ''}
+    ${recs.artists.length ? `<h3 class="sec">Artistas que te pueden gustar</h3><div class="recArts">${recs.artists.filter(a => !recNo.has('a:' + norm(a.name))).map((a, i) =>
+      `<button class="recArt" data-r="a" data-i="${recs.artists.indexOf(a)}"><span class="art round" style="background-image:url('${esc(a.pic)}')"></span><b>${esc(a.name)}</b><small>Como ${esc(a.because.slice(0, 2).join(' y '))}</small></button>`).join('')}</div>` : ''}
+    ${recs.tracks.length ? `<h3 class="sec">Canciones para ti</h3><ul class="list">${recs.tracks.map((t, i) => recNo.has('t:' + t.key) ? '' : recRow(t, i, 'tracks')).join('')}</ul>` : ''}
+    ${recs.albums.length ? `<h3 class="sec">Completa tus álbumes</h3><div class="alGrid row1">${recs.albums.map((a, i) =>
+      `<button class="recAl" data-r="al" data-i="${i}">${recCover(a.cover)}<b>${esc(a.title)}</b><small>Tienes ${a.have} de ${a.total} · faltan ${a.total - a.have}</small></button>`).join('')}</div>` : ''}
+    <p class="count recFoot">Actualizado ${new Date(recs.at).toLocaleDateString('es-MX', { day: 'numeric', month: 'short' })} · Datos: Deezer e iTunes.</p>
+    <div class="bar"><button class="pill" data-act="recGo">Actualizar recomendaciones</button>${recNo.size ? '<button class="pill" data-act="recReset">Volver a mostrar descartadas</button>' : ''}</div>`;
+}
+/* escuchar 30 segundos */
+const prevAudio = new Audio(); let prevBtn = null;
+function stopPreview() { prevAudio.pause(); if (prevBtn) prevBtn.querySelector('use').setAttribute('href', '#i-play'); prevBtn = null; }
+prevAudio.addEventListener('ended', stopPreview);
+async function playPreview(t, btn) {
+  if (prevBtn === btn) return stopPreview(); stopPreview();
+  if (!navigator.onLine) return toast('Necesitas internet para escuchar la muestra');
+  if (!audio.paused) audio.pause();
+  prevBtn = btn; btn.querySelector('use').setAttribute('href', '#i-pause');
+  const go = async url => { prevAudio.src = url; await prevAudio.play(); };
+  try { if (!t.preview) throw 0; await go(t.preview); }
+  catch { try {   // las muestras de Deezer caducan: pido una nueva
+    let url = '';
+    if (t.dz) url = (await dz('/track/' + t.dz)).preview;
+    if (!url) url = bestMatch(await itunes(t.artist + ' ' + t.title, 'song'), { title: t.title, artist: t.artist, album: '' })?.previewUrl;
+    if (!url) throw 0; t.preview = url; if (prevBtn === btn) await go(url);
+  } catch { if (prevBtn === btn) { stopPreview(); toast('No hay muestra para esta canción'); } } }
+}
+/* dónde comprar */
+async function buyDialog(t, isAlbum) {
+  const q = encodeURIComponent(`${t.artist} ${t.title}`);
+  const v = await openDialog(`<h3>Comprar «${esc(t.title)}»</h3><p>${esc(t.artist)}${isAlbum ? ' · álbum completo' : ''}</p>
+    <div class="buy">
+      <a class="buyOpt" href="https://bandcamp.com/search?q=${q}&item_type=${isAlbum ? 'a' : 't'}" target="_blank" rel="noopener"><b>Bandcamp</b><small>Te da el archivo (MP3 o FLAC) para subirlo a Mi Música. La mayor parte del dinero va al artista.</small></a>
+      <a class="buyOpt" href="https://www.qobuz.com/us-en/search?q=${q}" target="_blank" rel="noopener"><b>Qobuz</b><small>Descarga en alta calidad (FLAC/MP3) que puedes guardar en Archivos.</small></a>
+      <a class="buyOpt" id="buyIt" href="https://music.apple.com/mx/search?term=${q}" target="_blank" rel="noopener"><b>iTunes Store <span id="buyPrice"></span></b><small>Ojo: lo que compras ahí se queda en la app Música; no se puede pasar a Mi Música.</small></a>
+    </div>
+    <div class="dlgBtns">${isAlbum ? '' : '<button class="pill danger" value="no">No me interesa</button>'}<button class="pill acc" type="button" data-close>Cerrar</button></div>`,
+    async f => { // el enlace directo de iTunes con su precio
+      let url = t.itunes, price = t.price, cur = t.cur;
+      if (!url && navigator.onLine) try { const h = bestMatch(await itunes(t.artist + ' ' + t.title, 'song'), { title: t.title, artist: t.artist, album: t.album || '' }); if (h) { url = t.itunes = h.trackViewUrl; price = t.price = h.trackPrice; cur = t.cur = h.currency; } } catch {}
+      const a = f.querySelector('#buyIt'); if (url && a) a.href = url.replace(/[?&]uo=\d+/, '') + (url.includes('?') ? '&' : '?') + 'app=itunes';
+      const pe = f.querySelector('#buyPrice'); if (pe && price > 0) pe.textContent = '· ' + money(price, cur);
+    });
+  if (v === 'no') { recNo.add('t:' + t.key); lsSet(REC_NO, [...recNo]); render(); toast('Listo, no la vuelvo a sugerir'); }
+}
+async function artistDialog(a) {
+  stopPreview();
+  const v = await openDialog(`<h3>${esc(a.name)}</h3><p>Se parece a ${esc(a.because.join(', '))}${a.fans ? ` · ${a.fans.toLocaleString('es-MX')} fans` : ''}</p>
+    <ul class="list dlgList">${(a.top || []).map((t, i) => recRow(t, i, 'x')).join('') || '<p>Sin canciones disponibles.</p>'}</ul>
+    <div class="dlgBtns"><button class="pill danger" value="no">No me interesa</button><button class="pill acc" type="button" data-close>Cerrar</button></div>`,
+    f => f.addEventListener('click', e => recClick(e, a.top || [])));
+  stopPreview();
+  if (v === 'no') { recNo.add('a:' + norm(a.name)); lsSet(REC_NO, [...recNo]); render(); toast('Listo, no lo vuelvo a sugerir'); }
+}
+async function albumRecDialog(al) {
+  stopPreview();
+  await openDialog(`<h3>${esc(al.title)}</h3><p>${esc(al.artist)} · tienes ${al.have} de ${al.total} canciones${al.price > 0 ? ` · álbum completo ${money(al.price, al.cur)}` : ''}</p>
+    <ul class="list dlgList">${al.missing.map((t, i) => recRow(t, i, 'x')).join('')}</ul>
+    <div class="dlgBtns"><button class="pill" type="button" id="buyAl">Comprar álbum</button><button class="pill acc" type="button" data-close>Cerrar</button></div>`,
+    (f, d) => { f.addEventListener('click', e => recClick(e, al.missing));
+      f.querySelector('#buyAl').onclick = () => { d.close(''); setTimeout(() => buyDialog({ title: al.title, artist: al.artist, itunes: al.itunes, price: al.price, cur: al.cur }, true), 50); }; });
+  stopPreview();
+}
+function recClick(e, list) {
+  const row = e.target.closest('[data-r]'); if (!row) return false;
+  const i = +row.dataset.i, b = e.target.closest('[data-rb]');
+  if (row.dataset.r === 'a') { artistDialog(recs.artists[i]); return true; }
+  if (row.dataset.r === 'al') { albumRecDialog(recs.albums[i]); return true; }
+  const t = (list || recs.tracks)[i]; if (!t) return true; e.preventDefault();
+  if (b?.dataset.rb === 'buy') { if (e.target.closest('dialog')) { e.target.closest('dialog').close(''); setTimeout(() => buyDialog(t), 50); } else buyDialog(t); }
+  else playPreview(t, row.querySelector('[data-rb=prev]'));
+  return true;
+}
+
 /* ---------- importar canciones ---------- */
 async function importFiles(files) {
   files = [...files]; if (!files.length) return;
@@ -897,7 +1069,10 @@ const cur = () => byId.get(P.queue[P.order[P.qi]]);
 /* historial: lo que sonó hace poco se manda al final del aleatorio */
 const RECENT = 'mm-recent';
 let recent = (() => { try { return JSON.parse(localStorage.getItem(RECENT)) || []; } catch { return []; } })();
-function markPlayed(id) { recent = recent.filter(x => x !== id); recent.push(id); if (recent.length > 300) recent = recent.slice(-300);
+const PLAYS = 'mm-plays';
+let plays = (() => { try { return JSON.parse(localStorage.getItem(PLAYS)) || {}; } catch { return {}; } })(), countedFor = null;
+function countPlay(s) { if (countedFor === s.id) return; countedFor = s.id; plays[s.id] = (plays[s.id] || 0) + 1; try { localStorage.setItem(PLAYS, JSON.stringify(plays)); } catch {} }
+function markPlayed(id) { countedFor = null; recent = recent.filter(x => x !== id); recent.push(id); if (recent.length > 300) recent = recent.slice(-300);
   try { localStorage.setItem(RECENT, JSON.stringify(recent)); } catch {} }
 const rnd = n => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % n; };
 function smartShuffle(idx, first) {
@@ -954,6 +1129,7 @@ audio.addEventListener('timeupdate', () => {
   const d = audio.duration || cur()?.duration || 0, t = audio.currentTime;
   $('#miniProg').style.width = d ? (t / d * 100) + '%' : 0;
   if (!$('#player').hidden && !seeking) { $('#seek').value = d ? t / d * 1000 : 0; $('#tCur').textContent = fmt(t); $('#tDur').textContent = fmt(d); }
+  if (t > 30 && cur()) countPlay(cur());
   syncLyrics(); seek.style.setProperty('--p', (d ? t / d * 100 : 0) + '%');
   if (sleepAt) { if (Date.now() >= sleepAt) { sleepAt = 0; audio.pause(); toast('Buenas noches'); } updateTimerBtn(); }
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveState(); }
@@ -1127,6 +1303,11 @@ function render() {
       <p class="count" id="songCount"></p><ul class="list" id="songList"></ul>`;
     $('#q').oninput = e => { query = e.target.value; renderSongs(); };
     renderSongs();
+  } else if (view.tab === 'recs') {
+    $('#viewTitle').textContent = 'Para ti';
+    if (recs && !recBusy) top.innerHTML = '<button class="icon" data-act="recGo" aria-label="Actualizar"><svg><use href="#i-refresh"/></svg></button>';
+    main.innerHTML = recsHTML();
+    if (navigator.onLine && !recBusy && recs && (recs.sig !== libSig() && Date.now() - recs.at > 864e5 || Date.now() - recs.at > 7 * 864e5)) setTimeout(() => loadRecs(), 300);
   } else if (view.tab === 'albums') {
     $('#viewTitle').textContent = 'Álbumes';
     top.innerHTML = '<button class="icon" data-act="newAl" aria-label="Crear álbum"><svg><use href="#i-plus"/></svg></button>';
@@ -1233,6 +1414,8 @@ function helpHTML() {
   <h2>Portadas y letras de internet</h2>
   <p>Con internet, la app busca las portadas en iTunes y las letras en LRCLIB, y las guarda en tu teléfono para usarlas sin datos. Si una canción no trae álbum o género, también se lo completa. En el reproductor toca <b>Letra</b>: si la letra viene sincronizada, avanza sola con la canción y puedes tocar una línea para saltar ahí.</p>
   <div class="bar" style="padding:0"><button class="pill acc" data-act="netCovers">Buscar portadas</button><button class="pill" data-act="netLyrics">Descargar todas las letras</button></div>
+  <h2>Para ti: música para comprar</h2>
+  <p>La pestaña <b>Para ti</b> mira qué artistas tienes y cuáles escuchas más, busca artistas parecidos (con Deezer) y te sugiere canciones y los álbumes que tienes a medias (con iTunes). Toca ▶ para oír 30 segundos y 🛒 para ver dónde comprar. Para usarla en esta app conviene <b>Bandcamp</b> o <b>Qobuz</b>, que te dan el archivo; lo que compras en iTunes se queda en la app Música. Si algo no te gusta, ábrelo y toca «No me interesa».</p>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -1249,7 +1432,7 @@ async function storageInfo() {
 }
 
 /* ---------- eventos ---------- */
-$('.tabs').onclick = e => { const b = e.target.closest('button'); if (!b) return; view = { tab: b.dataset.tab }; editMode = false; query = ''; render(); scrollTo(0, 0); };
+$('.tabs').onclick = e => { const b = e.target.closest('button'); if (!b) return; stopPreview(); view = { tab: b.dataset.tab }; editMode = false; query = ''; render(); scrollTo(0, 0); };
 $('#filePick').onchange = e => { importFiles(e.target.files); e.target.value = ''; };
 $('#bkPick').onchange = e => { const f = [...e.target.files]; e.target.value = ''; restoreBackup(f); };
 document.addEventListener('click', async e => {
@@ -1270,6 +1453,8 @@ document.addEventListener('click', async e => {
     else if (act === 'netLyrics') fetchAllLyrics();
     else if (act === 'backup') backupMenu();
     else if (act === 'restore') { const i = $('#bkPick'); i.value = ''; i.click(); }
+    else if (act === 'recGo') loadRecs(true);
+    else if (act === 'recReset') { recNo.clear(); lsSet(REC_NO, []); render(); }
     else if (act === 'help') { view = { tab: 'help' }; render(); scrollTo(0, 0); }
     else if (act === 'gMenu') { const g = getGenres().find(x => x.key === view.key); if (!g) return;
       const a = await choose(g.name, [{ label: 'Cambiar nombre del género', value: 'ren' }, { label: 'Crear playlist con este género', value: 'pl' }, { label: 'Quitar este género (volver a automático)', value: 'auto', danger: true }]);
@@ -1288,6 +1473,7 @@ document.addEventListener('click', async e => {
     else if (act === 'plAdd') { const ids = await pickSongs('Agregar a ' + pl.name); if (ids.length) { pl.items.push(...ids.map(id => ({ songId: id, title: byId.get(id).title, artist: byId.get(id).artist }))); await DB.put('playlists', pl); render(); } }
     return;
   }
+  if (view.tab === 'recs' && !e.target.closest('dialog') && recClick(e)) return;
   const card = e.target.closest('.alCard');
   if (card && !e.target.closest('dialog')) { view = view.tab === 'artist' ? { tab: 'album', key: card.dataset.al, back: 'artist', artistKey: view.key } : { tab: 'album', key: card.dataset.al, back: 'albums' }; render(); scrollTo(0, 0); return; }
   const gt0 = e.target.closest('.gTile'); if (gt0 && !e.target.closest('dialog')) { view = { tab: 'genre', key: gt0.dataset.g }; render(); scrollTo(0, 0); return; }
