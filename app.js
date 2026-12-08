@@ -369,7 +369,7 @@ async function findDuplicates() {
   for (const g of groups) { const keep = g[0];
     for (const x of g.slice(1)) {
       for (const p of playlists) { let ch = false; for (const it of p.items) if (it.songId === x.id) { it.songId = keep.id; ch = true; } if (ch) await DB.put('playlists', p); }
-      if (cur() === x) audio.pause();
+      if (cur() === x) userPause();
       await DB.del('files', x.id); await DB.del('songs', x.id); byId.delete(x.id);
     } }
   const gone = new Set(groups.flatMap(g => g.slice(1).map(x => x.id)));
@@ -921,7 +921,7 @@ prevAudio.addEventListener('ended', stopPreview);
 async function playPreview(t, btn) {
   if (prevBtn === btn) return stopPreview(); stopPreview();
   if (!navigator.onLine) return toast('Necesitas internet para escuchar la muestra');
-  if (!audio.paused) audio.pause();
+  if (!audio.paused) userPause();
   prevBtn = btn; btn.querySelector('use').setAttribute('href', '#i-pause');
   const go = async url => { prevAudio.src = url; await prevAudio.play(); };
   try { if (!t.preview) throw 0; await go(t.preview); }
@@ -1128,7 +1128,7 @@ function smartShuffle(idx, first) {
     const m = out.findIndex((x, q) => q > k && art(x) !== art(out[k - 1])); if (m > 0) [out[k], out[m]] = [out[m], out[k]]; }
   return out;
 }
-function setOrder(keepId) {
+function setOrder(keepId) { setTimeout(preloadNext, 300);
   P.order = P.queue.map((_, i) => i);
   if (P.shuffle) P.order = smartShuffle(P.order, keepId);
   P.qi = keepId != null ? P.order.indexOf(keepId) : 0;
@@ -1140,16 +1140,50 @@ function playQueue(ids, start, label, shuffle) {
   setOrder(start ?? (P.shuffle ? Math.floor(Math.random() * ids.length) : 0));
   loadCurrent(true);
 }
+/* que la música no se corte:
+   - la siguiente canción se deja lista desde antes, así al terminar una se cambia al instante
+     (si hay que esperar a leerla, el iPhone puede dormir la app con la pantalla bloqueada)
+   - la música es la prioridad: suena aunque el celular esté en silencio, y vuelve sola
+     después de una llamada, alarma, Siri o un sonido de otra app */
+let wantPlay = false, wasInterrupted = false, resumeT = 0;
+const playNow = () => { wantPlay = true; return audio.play(); };
+const userPause = () => { wantPlay = false; audio.pause(); };
+if (navigator.audioSession) try { navigator.audioSession.type = 'playback'; } catch {}
+function tryResume(tries = 6) {
+  clearTimeout(resumeT);
+  if (!wantPlay || !audio.paused || audio.ended || !cur()) return;
+  audio.play().catch(() => { if (tries > 1) resumeT = setTimeout(() => tryResume(tries - 1), 1500); });
+}
+if (navigator.audioSession) navigator.audioSession.addEventListener?.('statechange', () => {
+  const st = navigator.audioSession.state;
+  if (st === 'interrupted') { if (wantPlay) wasInterrupted = true; }
+  else if (wasInterrupted) { wasInterrupted = false; setTimeout(tryResume, 400); }
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden && wasInterrupted) { wasInterrupted = false; tryResume(); } });
+function nextIndex() { return P.qi + 1 < P.order.length ? P.qi + 1 : (P.repeat === 'all' && !P.shuffle ? 0 : -1); }
+async function preloadNext() {
+  const k = nextIndex(), id = k >= 0 ? P.queue[P.order[k]] : null;
+  if (P.pre && P.pre.id === id) return;
+  if (P.pre) { URL.revokeObjectURL(P.pre.url); P.pre = null; }
+  if (!id || !byId.has(id)) return;
+  const buf = await DB.get('files', id); if (!buf || nextIndex() !== k || P.queue[P.order[k]] !== id) return;
+  if (P.pre) URL.revokeObjectURL(P.pre.url);
+  P.pre = { id, url: URL.createObjectURL(new Blob([buf], { type: byId.get(id).type || 'audio/mpeg' })) };
+}
 async function loadCurrent(play, at = 0) {
   const s = cur(); if (!s) return;
-  const buf = await DB.get('files', s.id);
-  if (!buf) { toast(`Falta el archivo de "${s.title}"`); return; }
+  let url;
+  if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
+  else { const buf = await DB.get('files', s.id);
+    if (!buf) { toast(`Falta el archivo de "${s.title}"`); if (play && P.queue.length > 1) setTimeout(() => next(true), 800); return; }
+    if (cur() !== s) return; url = URL.createObjectURL(new Blob([buf], { type: s.type || 'audio/mpeg' })); }
   if (P.url) URL.revokeObjectURL(P.url);
-  P.url = URL.createObjectURL(new Blob([buf], { type: s.type || 'audio/mpeg' }));
-  audio.src = P.url;
+  P.url = url; audio.src = url;
   if (at) audio.addEventListener('loadedmetadata', () => { audio.currentTime = at; }, { once: true });
-  if (play) audio.play().catch(() => toast('Toca ▶ para reproducir'));
+  if (play) playNow().catch(() => { if (document.hidden) wasInterrupted = true; else toast('Toca ▶ para reproducir'); });
+  else wantPlay = false;
   markPlayed(s.id); updateNow(); saveState(); setMediaHandlers();
+  setTimeout(preloadNext, 1500);
 }
 function next(auto) {
   if (!P.queue.length) return;
@@ -1161,8 +1195,10 @@ function prev() {
   if (audio.currentTime > 3 || P.qi <= 0) { audio.currentTime = 0; return; }
   P.qi--; loadCurrent(true);
 }
-const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? audio.play().catch(() => {}) : audio.pause(); };
-audio.addEventListener('ended', () => { if (sleepEnd) { sleepEnd = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; audio.play(); } else next(true); });
+const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? playNow().catch(() => {}) : userPause(); };
+audio.addEventListener('ended', () => { if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
+audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
+  toast(`No pude reproducir "${cur().title}". Paso a la siguiente.`, 3000); if (P.queue.length > 1 && wantPlay) setTimeout(() => next(true), 600); });
 audio.addEventListener('play', updatePlayIcons); audio.addEventListener('pause', () => { updatePlayIcons(); saveState(); });
 let lastSave = 0;
 audio.addEventListener('timeupdate', () => {
@@ -1171,7 +1207,7 @@ audio.addEventListener('timeupdate', () => {
   if (!$('#player').hidden && !seeking) { $('#seek').value = d ? t / d * 1000 : 0; $('#tCur').textContent = fmt(t); $('#tDur').textContent = fmt(d); }
   if (t > 30 && cur()) countPlay(cur());
   syncLyrics(); seek.style.setProperty('--p', (d ? t / d * 100 : 0) + '%');
-  if (sleepAt) { if (Date.now() >= sleepAt) { sleepAt = 0; audio.pause(); toast('Buenas noches'); } updateTimerBtn(); }
+  if (sleepAt) { if (Date.now() >= sleepAt) { sleepAt = 0; userPause(); toast('Buenas noches'); } updateTimerBtn(); }
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveState(); }
   if ('mediaSession' in navigator && d && navigator.mediaSession.setPositionState) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(t, d), playbackRate: 1 }); } catch {}
 });
@@ -1203,7 +1239,7 @@ function updateNow() {
 function setMediaHandlers() {
   if (!('mediaSession' in navigator)) return;
   const ms = navigator.mediaSession, set = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
-  set('play', () => audio.play()); set('pause', () => audio.pause());
+  set('play', () => playNow()); set('pause', () => userPause());
   set('seekbackward', null); set('seekforward', null);
   set('previoustrack', prev); set('nexttrack', () => next(false));
   set('seekto', e => { audio.currentTime = e.seekTime; });
