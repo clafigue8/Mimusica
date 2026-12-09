@@ -1343,7 +1343,8 @@ async function migrateFiles() {
 const LOG = 'mm-log', ALIVE = 'mm-alive';
 function mmLog(msg) { try { const l = JSON.parse(localStorage.getItem(LOG) || '[]'); l.push([Date.now(), msg]); localStorage.setItem(LOG, JSON.stringify(l.slice(-80))); } catch {} }
 (() => { try { const a = JSON.parse(localStorage.getItem(ALIVE) || 'null');
-  if (a && a.playing && Date.now() - a.t < 15 * 60e3) mmLog(`iOS cerró la app mientras sonaba «${a.title}» (min ${a.at}). Suele pasar por falta de memoria.`);
+  if (a && a.playing) { const ago = Math.round((Date.now() - a.t) / 60e3);
+    mmLog(`La app se cerró mientras sonaba «${a.title}» (en ${a.at})${ago >= 1 ? `, hace unos ${ago} min` : ''}. La cerró iOS (no fue una pausa).`); }
   mmLog('App abierta'); } catch {} })();
 setInterval(() => { try { localStorage.setItem(ALIVE, JSON.stringify({ t: Date.now(), playing: !audio.paused, title: cur()?.title || '', at: fmt(audio.currentTime) })); } catch {} }, 4000);
 addEventListener('pagehide', () => { try { localStorage.setItem(ALIVE, JSON.stringify({ t: Date.now(), playing: false })); } catch {} });
@@ -1363,7 +1364,7 @@ function tryResume(tries = 6) {
 }
 if (navigator.audioSession) navigator.audioSession.addEventListener?.('statechange', () => {
   const st = navigator.audioSession.state;
-  mmLog('Sesión de audio: ' + st);
+  if (st) mmLog('Sesión de audio: ' + ({ interrupted: 'interrumpida (llamada, alarma, Siri u otra app)', active: 'activa', inactive: 'inactiva' }[st] || st));
   if (st === 'interrupted') { if (wantPlay) wasInterrupted = true; }
   else if (wasInterrupted) { wasInterrupted = false; setTimeout(tryResume, 400); }
 });
@@ -1414,8 +1415,12 @@ function prev() {
 const startPlay = () => { if (P.needLoad) { P.needLoad = false; return loadCurrent(true, P.resumeAt); } return playNow().catch(() => {}); };
 const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? startPlay() : userPause(); };
 audio.addEventListener('ended', () => { endListen(true);  if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
-audio.addEventListener('pause', () => { if (!audio.ended && cur()) mmLog((wantPlay ? 'Se pausó sola' : 'Pausa tuya') + ` en «${cur().title}» ${fmt(audio.currentTime)}${document.hidden ? ' (pantalla bloqueada)' : ''}${navigator.audioSession ? ' · sesión: ' + navigator.audioSession.state : ''}`); });
+audio.addEventListener('pause', () => { if (!audio.ended && cur()) mmLog((wantPlay ? 'Se pausó sola' : 'Pausa tuya') + ` en «${cur().title}» ${fmt(audio.currentTime)}${document.hidden ? ' (pantalla bloqueada)' : ''}${navigator.audioSession?.state ? ' · sesión: ' + navigator.audioSession.state : ''}`); });
 for (const ev of ['stalled', 'waiting']) audio.addEventListener(ev, () => { if (cur() && wantPlay && audio.currentTime > 1) mmLog(`Audio ${ev === 'stalled' ? 'atorado' : 'esperando datos'} en «${cur().title}» ${fmt(audio.currentTime)}`); });
+let loggedSong = null;
+audio.addEventListener('playing', () => { const s = cur(); if (s && loggedSong !== s.id) { loggedSong = s.id; mmLog(`Sonando «${s.title}»${document.hidden ? ' (pantalla bloqueada)' : ''}`); } });
+audio.addEventListener('ended', () => { if (cur()) mmLog(`Terminó «${cur().title}»`); });
+document.addEventListener('visibilitychange', () => mmLog(document.hidden ? `App en segundo plano / pantalla bloqueada${audio.paused ? '' : ' (sonando)'}` : `Volviste a la app${cur() ? (audio.paused ? ' (música en pausa)' : ' (música sonando)') : ''}`));
 audio.addEventListener('error', () => { if (cur() && audio.src !== SILENT) mmLog(`Error de audio ${audio.error?.code || ''} en «${cur().title}»`); });
 audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
   toast(`No pude reproducir "${cur().title}". Paso a la siguiente.`, 3000); if (P.queue.length > 1 && wantPlay) setTimeout(() => next(true), 600); });
