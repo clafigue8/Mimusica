@@ -1379,8 +1379,27 @@ async function preloadNext() {
   if (P.pre) URL.revokeObjectURL(P.pre.url);
   P.pre = { id, url: URL.createObjectURL(blob) };
 }
+/* Con la pantalla bloqueada, iOS no deja arrancar una canción nueva si la anterior ya terminó del todo.
+   Por eso, con la pantalla bloqueada, se cambia a la siguiente un instante antes del final (sin dejar que el audio se detenga),
+   y si aun así no arranca, se vuelve a intentar. */
+let earlyDone = false, wdT = 0;
+function earlySwap(t, d) {
+  if (earlyDone || !document.hidden || !wantPlay || audio.paused || !d || d < 8 || d - t > 1.2) return;
+  if (P.repeat === 'one' || sleepEnd || sleepAt && Date.now() >= sleepAt) return;
+  const k = nextIndex(); if (k < 0 || !P.pre || P.pre.id !== P.queue[P.order[k]]) return;
+  earlyDone = true; mmLog(`Terminó «${cur().title}» (cambio anticipado, pantalla bloqueada)`); endListen(true); next(true);
+}
+function watchStart(s, url) {
+  clearTimeout(wdT); let tries = 0;
+  const chk = () => { if (audio.src !== url || !wantPlay || cur() !== s) return;
+    if (!audio.paused && audio.currentTime > 0.2) return;            // ya está sonando
+    if (++tries > 3) { mmLog(`«${s.title}» no arrancó después de 3 intentos`); return; }
+    mmLog(`«${s.title}» no arrancó; reintento ${tries}${document.hidden ? ' (pantalla bloqueada)' : ''}`);
+    try { if (tries > 1) audio.load(); } catch {} audio.play().catch(() => {}); wdT = setTimeout(chk, 3000); };
+  wdT = setTimeout(chk, 3000);
+}
 async function loadCurrent(play, at = 0) {
-  const s = cur(); if (!s) return; P.needLoad = false; endListen(false);
+  const s = cur(); if (!s) return; P.needLoad = false; endListen(false); earlyDone = false;
   let url;
   if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
   else { let buf;
@@ -1391,7 +1410,7 @@ async function loadCurrent(play, at = 0) {
   if (P.url) URL.revokeObjectURL(P.url);
   P.url = url; audio.src = url;
   if (at) audio.addEventListener('loadedmetadata', () => { audio.currentTime = at; }, { once: true });
-  if (play) playNow().catch(() => { if (document.hidden) wasInterrupted = true; else toast('Toca ▶ para reproducir'); });
+  if (play) { playNow().catch(() => { if (document.hidden) wasInterrupted = true; else toast('Toca ▶ para reproducir'); }); watchStart(s, url); }
   else wantPlay = false;
   markPlayed(s.id); updateNow(); saveState(); setMediaHandlers();
   setTimeout(preloadNext, 1500);
@@ -1414,12 +1433,11 @@ function prev() {
 }
 const startPlay = () => { if (P.needLoad) { P.needLoad = false; return loadCurrent(true, P.resumeAt); } return playNow().catch(() => {}); };
 const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? startPlay() : userPause(); };
-audio.addEventListener('ended', () => { endListen(true);  if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
+audio.addEventListener('ended', () => { if (earlyDone) return; if (cur()) mmLog(`Terminó «${cur().title}»${document.hidden ? ' (pantalla bloqueada)' : ''}`); endListen(true);  if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
 audio.addEventListener('pause', () => { if (!audio.ended && cur()) mmLog((wantPlay ? 'Se pausó sola' : 'Pausa tuya') + ` en «${cur().title}» ${fmt(audio.currentTime)}${document.hidden ? ' (pantalla bloqueada)' : ''}${navigator.audioSession?.state ? ' · sesión: ' + navigator.audioSession.state : ''}`); });
 for (const ev of ['stalled', 'waiting']) audio.addEventListener(ev, () => { if (cur() && wantPlay && audio.currentTime > 1) mmLog(`Audio ${ev === 'stalled' ? 'atorado' : 'esperando datos'} en «${cur().title}» ${fmt(audio.currentTime)}`); });
 let loggedSong = null;
 audio.addEventListener('playing', () => { const s = cur(); if (s && loggedSong !== s.id) { loggedSong = s.id; mmLog(`Sonando «${s.title}»${document.hidden ? ' (pantalla bloqueada)' : ''}`); } });
-audio.addEventListener('ended', () => { if (cur()) mmLog(`Terminó «${cur().title}»`); });
 document.addEventListener('visibilitychange', () => mmLog(document.hidden ? `App en segundo plano / pantalla bloqueada${audio.paused ? '' : ' (sonando)'}` : `Volviste a la app${cur() ? (audio.paused ? ' (música en pausa)' : ' (música sonando)') : ''}`));
 audio.addEventListener('error', () => { if (cur() && audio.src !== SILENT) mmLog(`Error de audio ${audio.error?.code || ''} en «${cur().title}»`); });
 audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
@@ -1433,7 +1451,7 @@ audio.addEventListener('timeupdate', () => {
   if (t > 30 && cur()) countPlay(cur());
   syncLyrics(); seek.style.setProperty('--p', (d ? t / d * 100 : 0) + '%');
   if (sleepAt) { if (Date.now() >= sleepAt) { sleepAt = 0; userPause(); toast('Buenas noches'); } updateTimerBtn(); }
-  listenTick();
+  listenTick(); earlySwap(t, d);
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveState(); }
   if ('mediaSession' in navigator && d && navigator.mediaSession.setPositionState) try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(t, d), playbackRate: 1 }); } catch {}
 });
