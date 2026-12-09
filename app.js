@@ -799,7 +799,7 @@ async function restoreBackup(fileList) {
       if (!fb) { if (!idMap.has(m.id)) { missing.add(m.id); const pd = { ...m, cover }; delete pd.coverRef; delete pd.fileRef; pending = pending.filter(x => x.id !== pd.id); pending.push(pd); await DB.put('pending', pd); } continue; }
       const { coverRef, fileRef, ...rest } = m, x = { ...rest, cover };
       if (byId.has(x.id)) x.id = uid();
-      await DB.put('files', await fb.arrayBuffer(), x.id); await DB.put('songs', x);
+      await DB.put('files', new Blob([fb], { type: x.type || 'audio/mpeg' }), x.id); await DB.put('songs', x);
       songs.push(x); byId.set(x.id, x); idMap.set(m.id, x.id); added.add(x.id); missing.delete(m.id);
     }
     for (const p of meta.playlists) {
@@ -1175,11 +1175,10 @@ async function importFiles(files) {
       const probe = { title, artist, fp: await fingerprint(f), duration: await getDuration(f) };
       const twin = songs.find(x => isDup(probe, x));
       if (twin) { dups.push([f.name, twin]); continue; }       // ya la tienes: no se sube
-      const buf = await f.arrayBuffer();
       const song = { id: uid(), fp: probe.fp, title, artist, album: tags.album || '', albumArtist: tags.albumArtist || '', track: parseInt(tags.track) || 0, genre: cleanGenre(tags.genre), cover: tags.cover || null, size: f.size, type,
         duration: probe.duration, added: Date.now() };
       song.q = await audioInfo(f, song.duration, song.cover ? song.cover.size : 0);
-      await DB.put('files', buf, song.id);
+      await DB.put('files', new Blob([f], { type: song.type || f.type || 'audio/mpeg' }), song.id);
       await DB.put('songs', song);
       const pd = pending.find(x => isDup(x, song));        // ¿venía en un respaldo ligero? le regreso sus datos
       if (pd) { for (const k of KEEP) if (pd[k] !== undefined) song[k] = pd[k]; if (pd.cover) song.cover = pd.cover;
@@ -1321,6 +1320,33 @@ function playQueue(ids, start, label, shuffle) {
   setOrder(start ?? (P.shuffle ? Math.floor(Math.random() * ids.length) : 0));
   loadCurrent(true);
 }
+/* Las canciones se guardan como archivo (Blob): iOS las lee directo del almacenamiento mientras suenan,
+   sin cargarlas completas en memoria. Las que se guardaron antes como datos sueltos se convierten poco a poco. */
+async function fileBlob(id) {
+  const v = await DB.get('files', id); if (!v) return null;
+  if (v instanceof Blob) return v;
+  const b = new Blob([v], { type: byId.get(id)?.type || 'audio/mpeg' });
+  DB.put('files', b, id).catch(() => {});
+  return b;
+}
+let migrating = false;
+async function migrateFiles() {
+  if (migrating) return; migrating = true; let n = 0;
+  for (const x of [...songs]) {
+    while (!audio.paused || document.hidden) await sleep(5000);     // solo mientras no suena nada
+    try { const v = await DB.get('files', x.id); if (v && !(v instanceof Blob)) { await DB.put('files', new Blob([v], { type: x.type || 'audio/mpeg' }), x.id); n++; } } catch {}
+    await sleep(150);
+  }
+  migrating = false; if (n) mmLog(`Convertí ${n === 1 ? '1 canción' : n + ' canciones'} al formato que no gasta memoria`);
+}
+/* registro para entender cortes */
+const LOG = 'mm-log', ALIVE = 'mm-alive';
+function mmLog(msg) { try { const l = JSON.parse(localStorage.getItem(LOG) || '[]'); l.push([Date.now(), msg]); localStorage.setItem(LOG, JSON.stringify(l.slice(-80))); } catch {} }
+(() => { try { const a = JSON.parse(localStorage.getItem(ALIVE) || 'null');
+  if (a && a.playing && Date.now() - a.t < 15 * 60e3) mmLog(`iOS cerró la app mientras sonaba «${a.title}» (min ${a.at}). Suele pasar por falta de memoria.`);
+  mmLog('App abierta'); } catch {} })();
+setInterval(() => { try { localStorage.setItem(ALIVE, JSON.stringify({ t: Date.now(), playing: !audio.paused, title: cur()?.title || '', at: fmt(audio.currentTime) })); } catch {} }, 4000);
+addEventListener('pagehide', () => { try { localStorage.setItem(ALIVE, JSON.stringify({ t: Date.now(), playing: false })); } catch {} });
 /* que la música no se corte:
    - la siguiente canción se deja lista desde antes, así al terminar una se cambia al instante
      (si hay que esperar a leerla, el iPhone puede dormir la app con la pantalla bloqueada)
@@ -1337,6 +1363,7 @@ function tryResume(tries = 6) {
 }
 if (navigator.audioSession) navigator.audioSession.addEventListener?.('statechange', () => {
   const st = navigator.audioSession.state;
+  mmLog('Sesión de audio: ' + st);
   if (st === 'interrupted') { if (wantPlay) wasInterrupted = true; }
   else if (wasInterrupted) { wasInterrupted = false; setTimeout(tryResume, 400); }
 });
@@ -1347,19 +1374,19 @@ async function preloadNext() {
   if (P.pre && P.pre.id === id) return;
   if (P.pre) { URL.revokeObjectURL(P.pre.url); P.pre = null; }
   if (!id || !byId.has(id)) return;
-  const buf = await DB.get('files', id); if (!buf || nextIndex() !== k || P.queue[P.order[k]] !== id) return;
+  let blob; try { blob = await fileBlob(id); } catch { return; } if (!blob || nextIndex() !== k || P.queue[P.order[k]] !== id) return;
   if (P.pre) URL.revokeObjectURL(P.pre.url);
-  P.pre = { id, url: URL.createObjectURL(new Blob([buf], { type: byId.get(id).type || 'audio/mpeg' })) };
+  P.pre = { id, url: URL.createObjectURL(blob) };
 }
 async function loadCurrent(play, at = 0) {
   const s = cur(); if (!s) return; P.needLoad = false; endListen(false);
   let url;
   if (P.pre && P.pre.id === s.id) { url = P.pre.url; P.pre = null; }       // ya estaba lista: cambio inmediato
   else { let buf;
-    try { buf = await DB.get('files', s.id); }
+    try { buf = await fileBlob(s.id); }
     catch { toast('No pude abrir la canción. Toca ▶ otra vez.'); P.needLoad = true; P.resumeAt = at; updateNow(); return; }
     if (!buf) { toast(`Falta el archivo de "${s.title}"`); if (play && P.queue.length > 1) setTimeout(() => next(true), 800); return; }
-    if (cur() !== s) return; url = URL.createObjectURL(new Blob([buf], { type: s.type || 'audio/mpeg' })); }
+    if (cur() !== s) return; url = URL.createObjectURL(buf); }
   if (P.url) URL.revokeObjectURL(P.url);
   P.url = url; audio.src = url;
   if (at) audio.addEventListener('loadedmetadata', () => { audio.currentTime = at; }, { once: true });
@@ -1387,6 +1414,9 @@ function prev() {
 const startPlay = () => { if (P.needLoad) { P.needLoad = false; return loadCurrent(true, P.resumeAt); } return playNow().catch(() => {}); };
 const toggle = () => { if (!cur()) { if (songs.length) playQueue(songs.map(s => s.id), 0, 'Canciones'); return; } audio.paused ? startPlay() : userPause(); };
 audio.addEventListener('ended', () => { endListen(true);  if (sleepEnd) { sleepEnd = false; wantPlay = false; updateTimerBtn(); toast('Buenas noches'); return; } if (P.repeat === 'one') { audio.currentTime = 0; playNow(); } else next(true); });
+audio.addEventListener('pause', () => { if (!audio.ended && cur()) mmLog((wantPlay ? 'Se pausó sola' : 'Pausa tuya') + ` en «${cur().title}» ${fmt(audio.currentTime)}${document.hidden ? ' (pantalla bloqueada)' : ''}${navigator.audioSession ? ' · sesión: ' + navigator.audioSession.state : ''}`); });
+for (const ev of ['stalled', 'waiting']) audio.addEventListener(ev, () => { if (cur() && wantPlay && audio.currentTime > 1) mmLog(`Audio ${ev === 'stalled' ? 'atorado' : 'esperando datos'} en «${cur().title}» ${fmt(audio.currentTime)}`); });
+audio.addEventListener('error', () => { if (cur() && audio.src !== SILENT) mmLog(`Error de audio ${audio.error?.code || ''} en «${cur().title}»`); });
 audio.addEventListener('error', () => { if (!audio.src || audio.src === SILENT || !cur()) return;
   toast(`No pude reproducir "${cur().title}". Paso a la siguiente.`, 3000); if (P.queue.length > 1 && wantPlay) setTimeout(() => next(true), 600); });
 audio.addEventListener('play', updatePlayIcons); audio.addEventListener('pause', () => { updatePlayIcons(); saveState(); });
@@ -1692,6 +1722,9 @@ function helpHTML() {
   <p>En Playlists toca <b>Playlists por idioma</b>: la app revisa la letra de cada canción y arma «En español» y «En inglés». Si una queda mal, cámbiala en sus ··· → «Idioma». Al volver a tocarlo, las dos listas se actualizan con tu música nueva.</p>
   <h2>Tu año en Mi Música</h2>
   <p>Desde el día que llegó esta función, la app anota lo que escuchas (solo en tu teléfono). En <b>Para ti</b> toca <b>Tu año en Mi Música</b> para ver tus minutos, tu canción, artista, álbum y género del año, tu momento del día, tus rachas y datos curiosos. Puedes verlo cuando quieras para saber cómo vas; al cumplirse el año queda tu resumen completo y empieza uno nuevo. La última pantalla se puede compartir como imagen. Tu historial se guarda también en los respaldos.</p>
+  <h2>Si la música se corta</h2>
+  <p>La app anota cuándo y por qué se detiene la música. Si te pasa, toca el botón y mándame lo que sale.</p>
+  <div class="bar" style="padding:0"><button class="pill" data-act="diag">Ver registro de cortes</button></div>
   <h2>Espacio</h2><div id="stor"><p>Calculando…</p></div>
   <h2>Importante</h2>
   <ul><li>Tu música vive solo en este teléfono, dentro de la app. Si la borras de la pantalla de inicio, se borra también.</li>
@@ -1730,6 +1763,8 @@ document.addEventListener('click', async e => {
     else if (act === 'backup') backupMenu();
     else if (act === 'restore') { const i = $('#bkPick'); i.value = ''; i.click(); }
     else if (act === 'recGo') loadRecs(true);
+    else if (act === 'diag') { const l = JSON.parse(localStorage.getItem(LOG) || '[]').slice(-40).reverse();
+      showCopy('Registro de cortes', 'Lo más reciente va primero. Cópialo y mándamelo.', l.map(([t, m]) => new Date(t).toLocaleString('es-MX', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ' — ' + m).join('\n') || 'Sin registros todavía.'); }
     else if (act === 'wrapOpen') openWrap(+e.target.closest('[data-act]').dataset.p);
     else if (act === 'langPl') { if (songs.length) langPlaylists(); else toast('Primero agrega canciones'); }
     else if (act === 'recReset') { recNo.clear(); lsSet(REC_NO, []); render(); }
@@ -1783,16 +1818,16 @@ document.addEventListener('click', async e => {
     for (const s of songs) byId.set(s.id, s); sortSongs();
   } catch (e) { $('#main').innerHTML = '<div class="empty"><h2>No se pudo abrir tu biblioteca</h2><p>Abre la app desde su ícono en la pantalla de inicio, no en modo privado.</p></div>'; return; }
   await inferGenres(); render(); restoreState();
-  setTimeout(backfillQuality, 1500);
+  setTimeout(backfillQuality, 1500); setTimeout(migrateFiles, 4000);
   if ('serviceWorker' in navigator) {
     const hadSW = !!navigator.serviceWorker.controller; let waitingReload = false;
     navigator.serviceWorker.register('sw.js').then(reg => {
       document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
     }).catch(() => {});
     // llegó una versión nueva: recarga sola si no está sonando nada (si está sonando, espera a la pausa)
-    const apply = () => { if (audio.paused && !$('#dlg').open) location.reload(); else waitingReload = true; };
+    const apply = () => { if (audio.paused && !wantPlay && !$('#dlg').open && !W) { mmLog('Actualización aplicada'); location.reload(); } else waitingReload = true; };
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW) apply(); });
-    audio.addEventListener('pause', () => { if (waitingReload) setTimeout(() => { if (audio.paused) apply(); }, 1500); });
+    audio.addEventListener('pause', () => { if (waitingReload && !wantPlay) setTimeout(() => { if (audio.paused && !wantPlay) apply(); }, 1500); });
   }
 })();
 }
