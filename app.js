@@ -1631,7 +1631,9 @@ function render() {
   } else if (view.tab === 'recs') {
     $('#viewTitle').textContent = 'Para ti';
     if (recs && !recBusy) top.innerHTML = '<button class="icon" data-act="recGo" aria-label="Actualizar"><svg><use href="#i-refresh"/></svg></button>';
-    main.innerHTML = wrapCardHTML() + recsHTML();
+    main.innerHTML = `<button class="wrapCard" data-act="help"><span class="wrapGlow"></span>
+    <small>Mi Música en tu celular</small><b>Descárgala y escucha tu música</b>
+    <span>Instálala en tu celular para escuchar las canciones que ya descargaste, sin internet. Toca para ver cómo.</span></button>` + recsHTML();
     if (navigator.onLine && !recBusy && recs && (recs.sig !== libSig() && Date.now() - recs.at > 864e5 || Date.now() - recs.at > 7 * 864e5)) setTimeout(() => loadRecs(), 300);
   } else if (view.tab === 'albums') {
     $('#viewTitle').textContent = 'Álbumes';
@@ -1743,8 +1745,6 @@ function helpHTML() {
   <p>La pestaña <b>Para ti</b> mira qué artistas tienes y cuáles escuchas más, busca artistas parecidos (con Deezer) y te sugiere canciones y los álbumes que tienes a medias (con iTunes). Toca ▶ para oír 30 segundos y 🛒 para ver dónde comprar. Para usarla en esta app conviene <b>Bandcamp</b> o <b>Qobuz</b>, que te dan el archivo; lo que compras en iTunes se queda en la app Música. Si algo no te gusta, ábrelo y toca «No me interesa».</p>
   <h2>Playlists por idioma</h2>
   <p>En Playlists toca <b>Playlists por idioma</b>: la app revisa la letra de cada canción y arma «En español» y «En inglés». Si una queda mal, cámbiala en sus ··· → «Idioma». Al volver a tocarlo, las dos listas se actualizan con tu música nueva.</p>
-  <h2>Tu año en Mi Música</h2>
-  <p>Desde el día que llegó esta función, la app anota lo que escuchas (solo en tu teléfono). En <b>Para ti</b> toca <b>Tu año en Mi Música</b> para ver tus minutos, tu canción, artista, álbum y género del año, tu momento del día, tus rachas y datos curiosos. Puedes verlo cuando quieras para saber cómo vas; al cumplirse el año queda tu resumen completo y empieza uno nuevo. La última pantalla se puede compartir como imagen. Tu historial se guarda también en los respaldos.</p>
   <h2>Si la música se corta</h2>
   <p>La app anota cuándo y por qué se detiene la música. Si te pasa, toca el botón y mándame lo que sale.</p>
   <div class="bar" style="padding:0"><button class="pill" data-act="diag">Ver registro de cortes</button></div>
