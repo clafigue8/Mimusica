@@ -852,7 +852,7 @@ const topBy = (m, n = 5) => [...m.entries()].sort((a, b) => b[1].v - a[1].v || b
 function bump(m, k, v, extra) { if (!k) return; const o = m.get(k) || m.set(k, { v: 0, n: 0, ...extra }).get(k); o.v += v; o.n++; }
 function wrapStats(ls, per) {
   ls = ls.filter(l => l.t >= per.from && l.t < per.to).sort((a, b) => a.t - b.t);
-  const St = { per, mins: 0, plays: 0, n: ls.length };
+  const St = { per, mins: 0, plays: 0, n: ls.length, span: Math.max(1, Math.ceil((Math.min(Date.now(), per.to) - per.from) / DAY)) };
   if (!ls.length) return St;
   const songsM = new Map(), arts = new Map(), albs = new Map(), gens = new Map(), days = new Map(), hours = new Array(24).fill(0), wd = new Array(7).fill(0), months = new Map(), skips = new Map(), sameDay = new Map(), langs = { es: 0, en: 0 };
   for (const l of ls) { const m = l.sec / 60, played = l.end || l.sec >= 30, s = byId.get(l.s); St.mins += m; if (played) St.plays++;
